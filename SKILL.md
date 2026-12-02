@@ -1,4 +1,4 @@
----
+﻿---
 name: foundation-pit-bid-boq
 description: 根据基坑支护方案图（DWG/DXF）与土方开挖专项施工方案（DOCX）编制基坑支护工程招标清单。当用户提供基坑支护图纸和施工方案并要求出招标清单、工程量清单、挂网喷浆清单、边坡支护报价清单，或要求核对图纸与方案的工程量差异时使用。产出含分部分项工程量清单、措施项目清单、工程量计算书、编制说明的 XLSX，工程量由图纸几何实算并可逐项追溯。
 agent_created: true
@@ -14,13 +14,17 @@ agent_created: true
 
 **一条命令跑完，不要逐个脚本跑，更不要通读 scripts/。**
 
-```bash
-python scripts/pipeline.py --dwg 图纸.dwg --docx 方案.docx --out out --project "项目名"
+> **执行环境**：本技能运行在 Windows 上，命令一律用 PowerShell 工具执行。
+> Windows 没有可用的 bash，**不要用 bash 工具跑下面的命令**，否则会直接失败。
+> 路径分隔符用反斜杠或正斜杠都行，Python 都能识别。
+
+```powershell
+python scripts\pipeline.py --dwg 图纸.dwg --docx 方案.docx --out out --project "项目名"
 ```
 
 只有 DXF 就给 `--dxf`，没有方案就省掉 `--docx`。它在一次调用里做完：转格式 → 解析图纸 → 提取方案 → 自动组配置 → 出四表清单 → 自动校验。
 
-产出都在 `out/` 下，**只需要读 `out/summary.md` 这一份**：
+产出都在 `out\` 下，**只需要读 `out\summary.md` 这一份**：
 
 - `summary.md` — 一页纸：图纸读到了什么量、自动填了什么、还缺什么
 - `config.draft.json` — 已填好周长/深度/坡率的配置
@@ -43,7 +47,7 @@ python scripts/pipeline.py --dwg 图纸.dwg --docx 方案.docx --out out --proje
 
 `pipeline.py` 会自动处理大部分环境问题。只有需要手工分步、或者排查依赖时，才单独跑：
 
-```bash
+```powershell
 python scripts/check_env.py
 ```
 
@@ -57,7 +61,7 @@ python scripts/check_env.py
 
 运行 `scripts/dwg_to_dxf.py`。**关键坑**：ODA File Converter 在设有 `http_proxy`/`https_proxy` 的环境下会静默退出、不报错也不产文件。脚本已清除代理环境变量，不要直接用 shell 调用 ODA。
 
-```bash
+```powershell
 python scripts/dwg_to_dxf.py <input.dwg或目录> <输出目录>
 ```
 
@@ -69,7 +73,7 @@ python scripts/dwg_to_dxf.py <input.dwg或目录> <输出目录>
 
 装了 ezdxf 就用 ezdxf；没装会自动切到内置 `dxf_lite`（纯标准库），输出结构完全一致，区别只有两点：块引用不展开、多段线里的圆弧按弦长计。基坑轮廓多由直线段构成，这两点通常不影响结果。GBK 编码的老图纸也能自动识别。
 
-```bash
+```powershell
 python scripts/analyze_dxf.py <input.dxf>                    # 人类可读输出
 python scripts/analyze_dxf.py <input.dxf> --json report.json  # 结构化输出（需指定文件名）
 ```
@@ -80,7 +84,7 @@ python scripts/analyze_dxf.py <input.dxf> --json report.json  # 结构化输出�
 
 用 `scripts/extract_docx.py` 导出纯文本，重点读：工程概况（开挖尺寸/深度）、施工工艺章节（挂网喷浆的坡面修整/网片铺设/泄水孔/喷射混凝土/养护）、材料计划表、监测章节。
 
-```bash
+```powershell
 python scripts/extract_docx.py <plan.docx> --output plan.txt
 ```
 
@@ -96,7 +100,7 @@ python scripts/extract_docx.py <plan.docx> --output plan.txt
 
 以 `assets/config.example.json` 为模板写配置文件，运行 `scripts/build_boq.py` 生成 XLSX。
 
-```bash
+```powershell
 python scripts/build_boq.py --config config.json --output 招标清单.xlsx
 ```
 
@@ -110,7 +114,7 @@ python scripts/build_boq.py --config config.json --output 招标清单.xlsx
 
 先运行 `scripts/verify_boq.py <清单.xlsx>` 做自动检查（公式引用列、工程量联动、合价行号、合计区间、合并单元格错位），再按 `references/qa_checklist.md` 逐条人工过一遍。
 
-```bash
+```powershell
 python scripts/verify_boq.py 招标清单.xlsx
 ```
 
