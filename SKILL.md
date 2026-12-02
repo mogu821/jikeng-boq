@@ -74,7 +74,20 @@ python scripts/check_env.py
 python scripts/dwg_to_dxf.py <input.dwg或目录> <输出目录>
 ```
 
-没有 ODA 时，脚本里转不了 DWG（**ezdxf 只能读 DXF，读不了 DWG**，别在这上面绕）。让用户在 CAD 里另存为 DXF，或安装 ODA File Converter。
+没有 ODA 时，脚本里转不了 DWG（**ezdxf 只能读 DXF，读不了 DWG**，别在这上面绕）。
+
+**本机没有 ODA 就到此为止，停下来问用户。** 以下动作全部禁止，做了只会白耗时间：
+
+- 禁止切换到另一台机器 / 另一个环境去转（文件过不去，环境也不共享）
+- 禁止寻找替代转换工具链、禁止试 CAD 快速看图之类的看图软件导出
+- 禁止用图像识别去“读”DWG 里的尺寸
+- 禁止反复重试转换
+
+正确做法只有一句，直接对用户说：
+
+> 这台机器没有 DWG 转换器。请在 CAD 里把图纸另存为 DXF 再发我，或者装一个 ODA File Converter。
+
+用户给了 DXF 之后，从 Step 3 继续，其余流程不变。
 
 ### Step 3 — 解析图纸
 
