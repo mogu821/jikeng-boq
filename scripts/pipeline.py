@@ -102,13 +102,79 @@ def _usable(p, layer_hint):
     return not (FRAME_PAT.search(layer) or NOPIT_PAT.search(layer))
 
 
+def chain_rings(polys, tol=1200.0):
+    """把端点相接的多段线串成环。
+
+    PDF 转出来的 DWG 常把一个坑的轮廓拆成几段开放线：一条长边、两根短端头、
+    几条直边，各自独立。只取最长那段当周长，量出来会只有真实的一半左右；
+    拿它去和方案的长宽对，反而显得图纸"对不上"，于是退回矩形外接——
+    矩形周长比异形轮廓大 10% 以上，坡面面积跟着一起高估。
+
+    按端点距离首尾相接，才能还原设计原本画的那一圈。
+    """
+    segs = [p for p in polys if p.get("start") and p.get("end")]
+    used = [False] * len(segs)
+    rings = []
+    for i, s in enumerate(segs):
+        if used[i]:
+            continue
+        used[i] = True
+        pts = [tuple(s["start"]), tuple(s["end"])]
+        total = s["length_mm"] or 0.0
+        members = [i]
+        closed = bool(s.get("closed"))
+        changed = True
+        while changed and not closed:
+            changed = False
+            tail = pts[-1]
+            for j, t in enumerate(segs):
+                if used[j]:
+                    continue
+                for a, b in ((tuple(t["start"]), tuple(t["end"])),
+                             (tuple(t["end"]), tuple(t["start"]))):
+                    if math.hypot(a[0] - tail[0], a[1] - tail[1]) <= tol:
+                        used[j] = True
+                        pts.append(b)
+                        total += t["length_mm"] or 0.0
+                        members.append(j)
+                        changed = True
+                        break
+                if changed:
+                    break
+            if len(pts) > 2 and math.hypot(pts[-1][0] - pts[0][0],
+                                           pts[-1][1] - pts[0][1]) <= tol:
+                closed = True
+        # 包围盒要按参与拼环的每一段各自的范围合，不能只看端点：
+        # 一条 U 形长边的两个端点可能都在同一侧，只按端点算出来的盒子会小一大截，
+        # 上口就套不住下口，两个环被当成两个坑。
+        xs = [v for k in members for v in (segs[k]["x_min"], segs[k]["x_max"])]
+        ys = [v for k in members for v in (segs[k]["y_min"], segs[k]["y_max"])]
+        rings.append({"layer": s.get("layer"), "closed": closed, "points": len(pts),
+                      "length_mm": round(total, 1),
+                      "x_min": min(xs), "x_max": max(xs),
+                      "y_min": min(ys), "y_max": max(ys)})
+    return rings
+
+
 def group_pits(report, layer_hint=None):
     """把闭合轮廓按空间位置聚成基坑组，每组给出 (上口, 下口)。
 
     一张基坑图常有好几个坑（1、2 号宿舍一个、探亲楼一个）。
     只取最长的一条会把几个坑混成一个，量成倍失真。
     """
-    closed = [p for p in report.get("polylines", []) if p.get("closed") and _usable(p, layer_hint)]
+    polys = [p for p in report.get("polylines", []) if _usable(p, layer_hint)]
+    if not layer_hint:
+        # 只串最长闭合线所在那一层。不指定图层时会把剖面图的边坡线、支护线
+        # 一起捞进来，串出来的环不是基坑，坑数和面积全乱。
+        pool = [p for p in polys if p.get("closed")] or polys
+        best = max(pool, key=lambda p: p["length_mm"], default=None)
+        if best:
+            polys = [p for p in polys if p.get("layer") == best.get("layer")]
+    closed = [p for p in polys if p.get("closed")]
+    # 拼得成环就用环，拼不成才退回单条闭合线
+    chained = [r for r in chain_rings(polys) if r["closed"]]
+    if chained:
+        closed = chained
     # 几平方米的闭合线是图例、剖面符号或索引圈，不是基坑。
     # 混进来会凭空多出几条"基坑3/4/5/6"，每个都带一整套排水防护子目。
     closed = [p for p in closed
@@ -120,9 +186,11 @@ def group_pits(report, layer_hint=None):
     def center(p):
         return ((p["x_min"] + p["x_max"]) / 2.0, (p["y_min"] + p["y_max"]) / 2.0)
 
-    def contains(a, b):
-        return (a["x_min"] <= b["x_min"] and a["x_max"] >= b["x_max"]
-                and a["y_min"] <= b["y_min"] and a["y_max"] >= b["y_max"])
+    def contains(a, b, tol=800.0):
+        # 拼出来的环有时比内圈大不到一个线宽，边界差几毫米就判不成包含，
+        # 上口和下口会各自成一个"坑"，坑数翻倍、坡面面积翻倍。
+        return (a["x_min"] <= b["x_min"] + tol and a["x_max"] >= b["x_max"] - tol
+                and a["y_min"] <= b["y_min"] + tol and a["y_max"] >= b["y_max"] - tol)
 
     # 同坑的上口与下口是同心套着的两条线，包围盒必有包含关系。
     # 靠"中心距离近"分组会把挨得近的两个独立基坑并成一个，漏掉一整套子目。
@@ -964,9 +1032,13 @@ def find_depth_for_plan(plan_text, label):
         if found:
             vals = {k: v[0] for k, v in found.items()}
             if len(set(vals.values())) > 1:
-                deep = max(vals, key=vals.get)
+                # 同一个坑的一圈坡面，各楼号深度不同是因为地面标高不同，
+                # 坡面是按整圈展开的，取平均才对应这圈坡面的实际深度；
+                # 取最深等于把整圈都按最深的地方算，坡面会白白多出百分之几。
+                avg_d = round(sum(vals.values()) / len(vals), 3)
                 detail = [f"{k} {v:g}m" for k, v in vals.items()]
-                return vals[deep], found[deep][1], detail
+                src = found[next(iter(vals))][1]
+                return avg_d, src, detail
             k = next(iter(vals))
             return vals[k], found[k][1], []
 

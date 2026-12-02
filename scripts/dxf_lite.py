@@ -214,6 +214,8 @@ def analyze(path):
                 polylines.append({
                     "layer": layer, "closed": closed, "points": len(points),
                     "length_mm": round(length, 1),
+                    "start": [round(points[0][0], 1), round(points[0][1], 1)],
+                    "end": [round(points[-1][0], 1), round(points[-1][1], 1)],
                     "x_min": round(min(xs), 1), "x_max": round(max(xs), 1),
                     "y_min": round(min(ys), 1), "y_max": round(max(ys), 1),
                 })
@@ -274,6 +276,8 @@ def analyze(path):
                 polylines.append({
                     "layer": layer, "closed": closed, "points": len(points),
                     "length_mm": round(length, 1),
+                    "start": [round(points[0][0], 1), round(points[0][1], 1)],
+                    "end": [round(points[-1][0], 1), round(points[-1][1], 1)],
                     "x_min": round(min(xs), 1), "x_max": round(max(xs), 1),
                     "y_min": round(min(ys), 1), "y_max": round(max(ys), 1),
                 })

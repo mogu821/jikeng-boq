@@ -80,6 +80,10 @@ def analyze_with_ezdxf(path):
                 polylines.append({
                     "layer": layer, "closed": bool(e.closed), "points": len(pts),
                     "length_mm": round(length, 1),
+                    # 首尾点必须留着：PDF 转 DWG 常把一个坑的轮廓拆成几段开放线，
+                    # 只有端点才能把它们重新串成一个环，光看 bbox 串不起来。
+                    "start": [round(pts[0][0], 1), round(pts[0][1], 1)],
+                    "end": [round(pts[-1][0], 1), round(pts[-1][1], 1)],
                     "x_min": round(min(p[0] for p in pts), 1),
                     "x_max": round(max(p[0] for p in pts), 1),
                     "y_min": round(min(p[1] for p in pts), 1),
