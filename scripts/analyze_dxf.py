@@ -99,7 +99,12 @@ def analyze_with_ezdxf(path):
 
 def analyze(path):
     if HAS_EZDXF:
-        return analyze_with_ezdxf(path)
+        try:
+            return analyze_with_ezdxf(path)
+        except Exception as exc:
+            print(f"[提示] ezdxf 解析失败（{type(exc).__name__}: {exc}），"
+                  f"改用内置 dxf_lite 重试。图纸可能来自旧版 CAD 或经过手工编辑。",
+                  file=sys.stderr)
     return dxf_lite.analyze(path)
 
 

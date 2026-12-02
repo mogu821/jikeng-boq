@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""One-command pipeline: drawing + construction plan -> BOQ draft + summary.
+
+This is the entry point. Do not run the individual scripts one at a time;
+run this once and read the summary it produces.
+
+Usage:
+    python scripts/pipeline.py --dwg 图纸.dwg --docx 方案.docx --out out
+    python scripts/pipeline.py --dxf 图纸.dxf --docx 方案.docx --out out
+    python scripts/pipeline.py --dxf 图纸.dxf --out out            # 只要图纸
+    python scripts/pipeline.py --dxf 图纸.dxf --out out --no-boq   # 只解析不出表
+
+Outputs in --out:
+    report.json        图纸解析结果（标注、图层、多段线）
+    plan.txt           施工方案纯文本
+    config.draft.json  自动填好的清单配置（待人工确认的参数已标出）
+    <工程名>.xlsx       四表清单（需 openpyxl）
+    summary.md         一页纸摘要：读到了什么、填了什么、还缺什么
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+
+DEPTH_PAT = re.compile(r"深\s*度?\s*[:：=]?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:m|米)?")
+SLOPE_PAT = re.compile(r"1\s*[:：]\s*(0\.\d+|\.\d+|\d+\.\d+)")
+NUM_PAT = re.compile(r"([0-9]+(?:\.[0-9]+)?)")
+
+
+def run(script, *args):
+    cmd = [sys.executable, os.path.join(HERE, script)] + list(args)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+
+
+def pick_polylines(report):
+    """Longest closed polyline (pit top outline) and longest open one."""
+    closed = [p for p in report.get("polylines", []) if p.get("closed")]
+    open_ = [p for p in report.get("polylines", []) if not p.get("closed")]
+    closed.sort(key=lambda p: -p["length_mm"])
+    open_.sort(key=lambda p: -p["length_mm"])
+    return (closed[0] if closed else None), (open_[0] if open_ else None)
+
+
+def grab_texts(report):
+    return [t.get("text", "") for t in report.get("texts", [])]
+
+
+def find_depth(texts):
+    for text in texts:
+        if "深" not in text:
+            continue
+        m = DEPTH_PAT.search(text)
+        if m:
+            return float(m.group(1)), text
+    for text in texts:
+        if "深" in text:
+            m = NUM_PAT.search(text)
+            if m:
+                return float(m.group(1)), text
+    return None, None
+
+
+def find_slope(texts):
+    for text in texts:
+        if "坡" not in text and "1:" not in text:
+            continue
+        m = SLOPE_PAT.search(text)
+        if m:
+            value = float(m.group(1))
+            if 0 < value < 5:
+                return value, text
+    return None, None
+
+
+def plan_hits(plan_text, keywords):
+    hits = []
+    for line in plan_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if any(k in stripped for k in keywords):
+            hits.append(stripped[:160])
+    return hits[:12]
+
+
+def build_config(base, top_len_m, bottom_len_m, depth, slope, project_name):
+    cfg = json.loads(json.dumps(base))
+    cfg["project"] = project_name
+    cfg["boq_title"] = f"{project_name}  基坑支护工程  分部分项工程量清单"
+    cfg["calc_title"] = f"{project_name}  基坑支护工程  工程量计算书"
+    cfg["measure_subtitle"] = f"工程名称：{project_name}"
+    cfg["notes_title"] = f"{project_name}  基坑支护工程招标清单  编制说明"
+
+    pending = []
+    for row in cfg.get("calc_rows", []):
+        name = str(row[1])
+        if "上口周长" in name and top_len_m:
+            row[2] = round(top_len_m, 2)
+        elif "下口周长" in name:
+            if bottom_len_m:
+                row[2] = round(bottom_len_m, 2)
+            else:
+                row[2] = None
+                pending.append("基坑下口周长：图纸未找到第二条闭合轮廓，需按放坡推算或补量")
+        elif "开挖深度" in name:
+            if depth:
+                row[2] = depth
+            else:
+                row[2] = None
+                pending.append("开挖深度：图纸标注未识别，请从方案或剖面图确认")
+        elif "坡率" in name:
+            if slope:
+                row[2] = slope
+            else:
+                row[2] = None
+                pending.append("边坡坡率：图纸未识别，土质一般取 0.75")
+    return cfg, pending
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dxf")
+    ap.add_argument("--dwg")
+    ap.add_argument("--docx")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--project", default="基坑支护工程")
+    ap.add_argument("--no-boq", action="store_true", help="只解析图纸和方案，不出来")
+    args = ap.parse_args()
+
+    if not args.dxf and not args.dwg:
+        ap.error("至少给 --dxf 或 --dwg 一个")
+
+    out = os.path.abspath(args.out)
+    os.makedirs(out, exist_ok=True)
+    log = []
+
+    dxf = args.dxf
+    if not dxf:
+        code, output = run("dwg_to_dxf.py", args.dwg, os.path.join(out, "dxf"))
+        log.append(f"[1/5] DWG→DXF  exit={code}")
+        if code != 0:
+            print(output)
+            sys.exit("DWG 转换失败，先看上面的报错；没有 ODA 的话让用户用 CAD 另存 DXF")
+        found = []
+        for name in os.listdir(os.path.join(out, "dxf")):
+            if name.lower().endswith(".dxf"):
+                found.append(os.path.join(out, "dxf", name))
+        if not found:
+            sys.exit("转换后没有产出 DXF 文件")
+        dxf = found[0]
+        log.append(f"      -> {dxf}")
+    else:
+        log.append("[1/5] 直接使用给定 DXF，跳过转换")
+
+    report_path = os.path.join(out, "report.json")
+    code, output = run("analyze_dxf.py", dxf, "--json", report_path)
+    log.append(f"[2/5] 解析图纸  exit={code}")
+    if code != 0:
+        print(output)
+        sys.exit("图纸解析失败")
+    with open(report_path, encoding="utf-8") as fh:
+        report = json.load(fh)
+    log.append(f"      parser={report.get('parser')}  图层 {len(report.get('layers', []))} 个  "
+               f"标注 {len(report.get('texts', []))} 条  多段线 {len(report.get('polylines', []))} 条")
+
+    plan_text = ""
+    if args.docx:
+        plan_path = os.path.join(out, "plan.txt")
+        code, output = run("extract_docx.py", args.docx, "--output", plan_path)
+        log.append(f"[3/5] 提取方案  exit={code}")
+        if code == 0 and os.path.exists(plan_path):
+            with open(plan_path, encoding="utf-8", errors="replace") as fh:
+                plan_text = fh.read()
+            log.append(f"      方案正文 {len(plan_text)} 字")
+    else:
+        log.append("[3/5] 未给 --docx，跳过方案提取")
+
+    top, bottom = pick_polylines(report)
+    texts = grab_texts(report)
+    depth, depth_src = find_depth(texts)
+    slope, slope_src = find_slope(texts)
+
+    top_len_m = top["length_mm"] / 1000.0 if top else None
+    bottom_len_m = bottom["length_mm"] / 1000.0 if bottom else None
+
+    with open(os.path.join(ROOT, "assets", "config.example.json"), encoding="utf-8") as fh:
+        base = json.load(fh)
+    cfg, pending = build_config(base, top_len_m, bottom_len_m, depth, slope, args.project)
+    config_path = os.path.join(out, "config.draft.json")
+    with open(config_path, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, ensure_ascii=False, indent=2)
+    log.append(f"[4/5] 生成配置草稿 -> config.draft.json（{len(pending)} 项待确认）")
+
+    xlsx_name = None
+    verify_line = None
+    if not args.no_boq:
+        xlsx_name = re.sub(r'[\\/:*?"<>|]', "_", args.project) + "_基坑支护招标清单.xlsx"
+        xlsx_path = os.path.join(out, xlsx_name)
+        code, output = run("build_boq.py", "--config", config_path, "--output", xlsx_path)
+        log.append(f"[5/5] 生成清单  exit={code}")
+        if code == 0:
+            code2, output2 = run("verify_boq.py", xlsx_path)
+            verify_line = [ln for ln in output2.splitlines() if "PASS" in ln or "ERROR" in ln.upper()]
+            verify_line = verify_line[0] if verify_line else f"verify exit={code2}"
+            log.append(f"      校验：{verify_line}")
+        else:
+            verify_line = "生成失败"
+            log.append("      生成失败，看下方输出")
+            print(output)
+
+    lines = ["# " + args.project + " 清单编排摘要", "", "## 执行过程", "```"]
+    lines += log
+    lines += ["```", "", "## 图纸读到的量", ""]
+    if top:
+        lines.append(f"- 上口周长 **{top_len_m:.2f} m**（图层「{top['layer']}」，闭合多段线 {top['points']} 点）")
+    else:
+        lines.append("- 上口周长：**未找到闭合多段线**，需人工确认轮廓图层")
+    if bottom:
+        lines.append(f"- 另一条多段线（未闭合，可能是坡顶线或分段线）{bottom_len_m:.2f} m，"
+                     f"图层「{bottom['layer']}」")
+    else:
+        lines.append("- 下口轮廓：未找到第二条闭合线，按放坡推算")
+    lines.append(f"- 开挖深度：{f'**{depth} m**（来源：「{depth_src}」）' if depth else '**未识别**'}")
+    lines.append(f"- 边坡坡率：{f'**1:{slope}**（来源：「{slope_src}」）' if slope else '**未识别**'}")
+    lines.append("")
+
+    if plan_text:
+        lines += ["## 方案里提到的量", ""]
+        for title, kws in [("开挖与深度", ["开挖", "深度", "标高"]),
+                           ("挂网喷浆", ["挂网", "喷射", "喷浆", "钢丝网", "钢板网"]),
+                           ("面积与工程量", ["面积", "m2", "m²", "工程量", "数量"]),
+                           ("监测与排水", ["监测", "泄水孔", "排水沟", "集水"])]:
+            hits = plan_hits(plan_text, kws)
+            if hits:
+                lines.append(f"**{title}**")
+                lines += [f"- {h}" for h in hits]
+                lines.append("")
+        lines += ["⚠️ 方案材料表的面积多为开挖面积，不是坡面面积，"
+                  "清单工程量一律按图纸实算，差异写进编制说明。", ""]
+
+    lines += ["## 已自动填好的参数", ""]
+    filled = []
+    for row in cfg.get("calc_rows", []):
+        if row[2] is not None:
+            filled.append(f"- {row[1]} = **{row[2]}**")
+    lines += filled or ["- （无）"]
+    lines.append("")
+
+    lines += ["## 仍需人工确认", ""]
+    if pending:
+        lines += [f"- [ ] {p}" for p in pending]
+    else:
+        lines.append("- [ ] 无待确认项，但仍需核对项目特征与计价边界")
+    lines += ["- [ ] 项目特征描述：材料规格、网孔尺寸、搭接与计价边界（见 references/feature_templates.md）",
+              "- [ ] 护坡三项（修整/挂网/喷射）工程量相同，须注明不得重复计量",
+              ""]
+
+    if xlsx_name:
+        lines += ["## 产出", "", f"- 清单：`{xlsx_name}`", f"- 配置：`config.draft.json`",
+                  f"- 图纸解析：`report.json`", f"- 校验：{verify_line}", ""]
+
+    summary_path = os.path.join(out, "summary.md")
+    with open(summary_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+
+    print("\n".join(log))
+    print(f"\n摘要：{summary_path}")
+    if xlsx_name:
+        print(f"清单：{os.path.join(out, xlsx_name)}")
+
+
+if __name__ == "__main__":
+    main()

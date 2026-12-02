@@ -10,6 +10,27 @@ agent_created: true
 
 把基坑支护方案图（DWG/DXF）和专项施工方案（DOCX）转成一份可直接招标的工程量清单：分部分项、措施项目、工程量计算书、编制说明四个工作表。核心原则是**按图纸几何实算，不照抄施工方案材料表的数量**，并且所有工程量由计算书公式驱动清单，可逐项追溯。
 
+## Quick start（先看这里）
+
+**一条命令跑完，不要逐个脚本跑，更不要通读 scripts/。**
+
+```bash
+python scripts/pipeline.py --dwg 图纸.dwg --docx 方案.docx --out out --project "项目名"
+```
+
+只有 DXF 就给 `--dxf`，没有方案就省掉 `--docx`。它在一次调用里做完：转格式 → 解析图纸 → 提取方案 → 自动组配置 → 出四表清单 → 自动校验。
+
+产出都在 `out/` 下，**只需要读 `out/summary.md` 这一份**：
+
+- `summary.md` — 一页纸：图纸读到了什么量、自动填了什么、还缺什么
+- `config.draft.json` — 已填好周长/深度/坡率的配置
+- `<项目名>_基坑支护招标清单.xlsx` — 四表清单
+- `report.json` / `plan.txt` — 需要深挖时的原始解析结果
+
+之后再按 summary 里「仍需人工确认」那几项逐条定稿，改 `config.draft.json` 后单独重跑 `build_boq.py` 就行。
+
+> 为什么不让你逐个跑脚本：8 个脚本共 40 KB，通读一遍就吃掉大半上下文，一轮十来分钟还容易卡死。要看某个脚本干什么，用 `--help`。
+
 ## When to use
 
 - 用户提供基坑支护 DWG/DXF 图纸 + 土方开挖或支护专项施工方案 DOCX，要求出招标清单/工程量清单。
@@ -18,13 +39,15 @@ agent_created: true
 
 ## Workflow
 
-### Step 0 — 环境自检（先跑这一步）
+### Step 0 — 环境自检
+
+`pipeline.py` 会自动处理大部分环境问题。只有需要手工分步、或者排查依赖时，才单独跑：
 
 ```bash
 python scripts/check_env.py
 ```
 
-一条命令列出基础库、ezdxf、matplotlib、python-docx、ODA 的状态，以及缺什么、该敲哪条命令补。缺 ezdxf 不影响出清单（自动降级到内置 `dxf_lite`）；缺 openpyxl 则一定出不了 XLSX，先装再往下走。
+一条命令列出 openpyxl、ezdxf、matplotlib、python-docx、ODA 的状态，以及缺什么、该敲哪条命令补。缺 ezdxf 不影响出清单（自动降级到内置 `dxf_lite`）；缺 openpyxl 则一定出不了 XLSX。
 
 ### Step 1 — 识别源文件
 
@@ -96,7 +119,8 @@ python scripts/verify_boq.py 招标清单.xlsx
 ## Resources
 
 ### scripts/
-- `check_env.py` — 环境自检：依赖、ODA、缺失项与修复命令（开工先跑）
+- `pipeline.py` — **一键入口**：图 + 方案 → 清单 + 摘要，一次调用跑完
+- `check_env.py` — 环境自检：依赖、ODA、缺失项与修复命令（排错时用）
 - `dwg_to_dxf.py` — 清除代理后调用 ODA 转换 DWG→DXF
 - `analyze_dxf.py` — 解析 DXF 文字标注、图层、几何量（ezdxf 优先，缺失自动降级）
 - `dxf_lite.py` — 零依赖 DXF 解析器，analyze_dxf 的内置兜底
