@@ -383,9 +383,13 @@ def main():
         fh.write("\n".join(lines))
 
     print("\n".join(log))
-    print(f"\n摘要：{summary_path}")
+    print("\n" + "=" * 64)
+    print("\n".join(lines))
+    print("=" * 64)
     if xlsx_name:
-        print(f"清单：{os.path.join(out, xlsx_name)}")
+        print(f"\n清单：{os.path.join(out, xlsx_name)}")
+    print(f"摘要文件：{summary_path}")
+    print("以上摘要已完整输出到终端，不要再去读 summary.md 或其他文件。")
 
 
 if __name__ == "__main__":
