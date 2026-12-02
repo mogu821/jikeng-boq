@@ -109,6 +109,10 @@ def group_pits(report, layer_hint=None):
     只取最长的一条会把几个坑混成一个，量成倍失真。
     """
     closed = [p for p in report.get("polylines", []) if p.get("closed") and _usable(p, layer_hint)]
+    # 几平方米的闭合线是图例、剖面符号或索引圈，不是基坑。
+    # 混进来会凭空多出几条"基坑3/4/5/6"，每个都带一整套排水防护子目。
+    closed = [p for p in closed
+              if (p["x_max"] - p["x_min"]) * (p["y_max"] - p["y_min"]) >= 50_000_000]
     if not closed:
         return []
     closed.sort(key=lambda p: -p["length_mm"])
@@ -198,10 +202,40 @@ SYSTEM_RULES = [
 
 BAR_KG = {16: 1.578, 18: 1.998, 20: 2.466, 22: 2.984, 25: 3.853, 28: 4.834, 32: 6.313}
 
-# 段落里出现任何一个，就说明这一坑自己写了做法，不必回头翻全文
+# 段落里出现任何一个，就说明这一坑自己写了做法，不必回头翻全文。
+# 不能把「支护」算进来：方案开头「本次深基坑边坡支护主要涉及…」满篇都是这两个字，
+# 一旦命中就不再回全文找做法，放坡挂网的坑会被判成自然放坡。
 ANY_SYS_PAT = re.compile(
     r"土钉|锚管|锚索|锚杆|灌注桩|排桩|冠梁|钢板桩|拉森|地下连续墙|"
-    r"挂网|喷射|喷浆|钢板网|钢筋网|钢丝网|放坡|抹面|支护")
+    r"挂网|喷射|喷浆|钢板网|钢筋网|钢丝网|放坡|抹面")
+
+
+def system_from_table(plan_text, label):
+    """直接读方案「边坡支护方式」这一列。
+
+    方案里凡是列了这张表，这一列就是设计给定的结论，比正文任何叙述都权威。
+    正文 1.1 节讲基础时会有「桩筏基础、桩身直径 800mm」，那些是基础桩，
+    拿它判支护形式会整项目判成桩锚。返回 (形式, 出处) 或 (None, None)。
+    """
+    if not plan_text:
+        return None, None
+    nos = split_building_nos(label) or ([label] if label else [])
+    if not nos:
+        return None, None
+    lines = plan_text.splitlines()
+    for i, ln in enumerate(lines):
+        if "支护方式" not in ln and "支护形式" not in ln:
+            continue
+        for j in range(i + 1, min(len(lines), i + 12)):
+            row = lines[j]
+            flat = row.replace(" ", "")
+            if not any(n.replace(" ", "") in flat for n in nos):
+                continue
+            sm = re.search(r"放坡[^\t]{0,10}|土钉墙|桩锚[^\t]{0,6}|钢板桩[^\t]{0,6}|地下连续墙", row)
+            if sm:
+                name, _ = detect_system(sm.group(0))
+                return name, row.strip()[:70]
+    return None, None
 
 
 def section_text(plan_text, label, span=10):
@@ -235,9 +269,19 @@ def section_text(plan_text, label, span=10):
 
 
 def detect_system(text):
-    """按关键词判支护形式，返回 (代码, 依据片段)。判不出给自然放坡。"""
+    """按关键词判支护形式，返回 (代码, 依据片段)。判不出给自然放坡。
+
+    方案 1.1 节讲基础时会写「桩筏基础、桩身直径 800mm」，这些桩是**基础桩**，
+    不是支护桩。要是让「桩」字先命中，整个放坡挂网项目会被判成桩锚，凭空出
+    灌注桩、冠梁、锚索一整套子目。所以先认「放坡＋挂网/喷浆」这种成对出现的
+    做法描述——它只可能来自边坡支护本身。
+    """
     if not text:
         return "slope_only", "无方案文本"
+    m = re.search(r"放坡\s*[+＋、,，]?\s*(?:挂网|喷浆|喷射混凝土|钢板网|钢筋网)", text)
+    if m:
+        lo = max(0, m.start() - 10)
+        return "slope_mesh", text[lo: m.end() + 20].replace("\n", " ").strip()
     for name, pat in SYSTEM_RULES:
         m = pat.search(text)
         if m:
@@ -446,6 +490,30 @@ def compute_quantities(top_m, bottom_m, depth, slope, params=None):
     return q
 
 
+def parse_plan_pits(plan_text):
+    """从方案正文抓「XX基坑长 A m、宽 B m」的尺寸表。
+
+    图纸从 PDF 转 DWG 常丢线：一个 182m 的长坑被拆成几段开放多段线，闭合的那段
+    只有一半，直接量图纸会把坑算小一半。方案里的长宽是设计给定的，两边对不上时
+    以方案为准，图纸用来校核。返回 [(部位, 长, 宽)]。
+    """
+    if not plan_text:
+        return []
+    out = []
+    for line in plan_text.splitlines():
+        for m in re.finditer(
+                r"([^ \t，,。；;：:]{2,24}?)\s*(?:基坑)?\s*长\s*([0-9]+(?:\.[0-9]+)?)\s*m?"
+                r"\s*[、，,]?\s*宽\s*([0-9]+(?:\.[0-9]+)?)", line):
+            name = m.group(1).strip(" ：:、，,")
+            L, W = float(m.group(2)), float(m.group(3))
+            if not (5 <= L <= 600 and 5 <= W <= 300):
+                continue
+            if not name or any(name == o[0] for o in out):
+                continue
+            out.append((name, L, W))
+    return out
+
+
 def grab_texts(report):
     return [t.get("text", "") for t in report.get("texts", [])]
 
@@ -575,10 +643,18 @@ def build_config(base, units, slope, project_name, drawing_name="", plan_name=""
         pre = label or ""
         sysname = q.get("system") or "slope_only"
         top = round(q.get("top") or 0, 2)
-        add(f"{pre}基坑上口周长", top, None, "图纸基坑轮廓图层上口线量取", top, "m", "图纸平面")
+        # 坑是按图纸量的还是按方案尺寸表建的，计算书必须写清，否则对量时找不到源头
+        geosrc = q.get("geo_src") or "图纸"
+        if geosrc.startswith("方案"):
+            top_expr, top_src = "方案尺寸表长×宽换算", "方案尺寸"
+        else:
+            top_expr, top_src = "图纸基坑轮廓图层上口线量取", "图纸平面"
+        add(f"{pre}基坑上口周长", top, None, top_expr, top, "m", top_src)
         if q.get("bottom"):
             bot = round(q["bottom"], 2)
-            add(f"{pre}基坑下口周长", bot, None, "图纸基坑轮廓图层下口线量取", bot, "m", "图纸平面")
+            add(f"{pre}基坑下口周长", bot, None,
+                "上口周长-8×深度×坡率" if geosrc.startswith("方案") else "图纸基坑轮廓图层下口线量取",
+                bot, "m", "计算" if geosrc.startswith("方案") else "图纸平面")
         else:
             add(f"{pre}基坑下口周长", None, None, "未找到下口轮廓，按上口计", None, "m", "待复核")
         add(f"{pre}平均周长", None, None, "(上口周长+下口周长)/2",
@@ -594,8 +670,8 @@ def build_config(base, units, slope, project_name, drawing_name="", plan_name=""
 
         if sysname in ("slope_mesh", "soil_nail", "slope_only"):
             add(f"{pre}喷层厚度", q.get("thk"), None, "方案面层做法", q.get("thk"), "mm", "方案")
-            add(f"{pre}喷射混凝土量", None, None, f"坡面面积×{q.get('thk')}mm",
-                round(q.get("shotcrete") or 0, 4), "m³", "计算")
+            add(f"{pre}喷射混凝土量（厚度含量，清单按㎡计量）", None, None,
+                f"坡面面积×{q.get('thk')}mm", round(q.get("shotcrete") or 0, 4), "m³", "计算")
         if sysname == "anchor_pile":
             add(f"{pre}喷层厚度", q.get("thk"), None, "方案面层做法", q.get("thk"), "mm", "方案")
             add(f"{pre}桩间喷浆面积", None, None,
@@ -797,31 +873,62 @@ def split_building_nos(label):
 
     图上常把两栋楼标成一个名字，方案却按楼分别给深度（1号4.82、2号4.89）。
     只认第一个「N号」会漏掉另一个，量就按错的那个深度算了。
+    两种写法都要认：`1号、2号` 和 `1、2号`。
     """
-    m = re.search(r"(\d+(?:\s*[、,，和及]\s*\d+)*)\s*号", label)
-    if not m:
-        return []
     out = []
-    for n in re.split(r"[、,，和及]", m.group(1)):
-        n = n.strip()
-        if n and f"{n}号" not in out:
-            out.append(f"{n}号")
+    for m in re.finditer(r"(\d+)\s*号", label):
+        k = f"{m.group(1)}号"
+        if k not in out:
+            out.append(k)
+    m = re.search(r"(\d+(?:\s*[、,，和及]\s*\d+)+)\s*号", label)
+    if m and len(out) <= 1:
+        # 「1、2号楼」只在最后一个数字后带「号」，finditer 会漏掉前面的 1
+        out = []
+        for n in re.split(r"[、,，和及]", m.group(1)):
+            n = n.strip()
+            if n and f"{n}号" not in out:
+                out.append(f"{n}号")
     return out
 
 
 def _depth_from_line(line):
-    """从一行方案文字里取深度，优先「深度」后面的数。"""
+    """从一行方案文字里取深度。
+
+    方案的深度表是按 tab 分列的「序号 / 楼号 / ±0.00 / 场平 / 底标高 / 深度 / 做法」，
+    叙述句里还夹着「筏板顶标高 -5.92m」这种数字。先按表格列取，再按「深度」两个字取，
+    最后才扫小数，并且跳过带「标高」的数字——否则 5.92 这种标高会被当成开挖深度。
+    """
+    if "\t" in line:
+        cand = []
+        for cell in line.split("\t"):
+            c = cell.strip().replace("m", "").replace("M", "")
+            try:
+                v = float(c)
+            except ValueError:
+                continue
+            if not c.startswith("-") and 1.0 <= v <= 15.0:
+                cand.append(v)
+        if cand:
+            # 表格是「序号 / 楼号 / ±0.00 / 场平 / 底标高 / 深度 / 做法」，
+            # 序号 1、2、3 也落在 1~15 区间，取第一个会拿到序号，必须取最后一个。
+            return cand[-1]
+
     m = re.search(r"深度[^0-9]{0,8}([0-9]+(?:\.[0-9]+)?)", line)
     if m:
         v = float(m.group(1))
         if 1.0 <= v <= 20.0:
             return v
-    for num in re.findall(r"([0-9]+\.[0-9]+)", line):
-        v = float(num)
+
+    for m in re.finditer(r"([0-9]+\.[0-9]+)", line):
+        v = float(m.group(1))
+        head = line[max(0, m.start() - 8):m.start()]
+        if "标高" in head:
+            continue
         if 1.0 <= v <= 20.0:
             return v
-    for num in re.findall(r"(?<![0-9.])([0-9]+)(?![0-9.])", line):
-        v = float(num)
+
+    for m in re.finditer(r"(?<![0-9.])([0-9]+)(?![0-9.])", line):
+        v = float(m.group(1))
         if 1.5 <= v <= 20.0:
             return v
     return None
@@ -838,15 +945,22 @@ def find_depth_for_plan(plan_text, label):
 
     nos = split_building_nos(label)
     found = {}
+    lines = plan_text.splitlines()
+    # 表格行（带 tab）里的深度是设计值；叙述句里的数字多是层数、檐高、标高。
+    # 先整轮扫表格，扫不到再退回叙述，别让「地上12层」抢先当成 12m 深。
+    groups = ([l for l in lines if "\t" in l], [l for l in lines if "\t" not in l])
     if len(nos) > 1:
-        for line in plan_text.splitlines():
-            flat = line.replace(" ", "")
-            for no in nos:
-                if no in found or no not in flat:
-                    continue
-                d = _depth_from_line(line)
-                if d:
-                    found[no] = (d, line.strip()[:60])
+        for group in groups:
+            for line in group:
+                flat = line.replace(" ", "")
+                for no in nos:
+                    if no in found or no not in flat:
+                        continue
+                    d = _depth_from_line(line)
+                    if d:
+                        found[no] = (d, line.strip()[:60])
+            if found:
+                break
         if found:
             vals = {k: v[0] for k, v in found.items()}
             if len(set(vals.values())) > 1:
@@ -858,13 +972,14 @@ def find_depth_for_plan(plan_text, label):
 
     # 单一楼号或拆不出来时，按整体名字匹配
     keys = [label] + nos
-    for line in plan_text.splitlines():
-        flat = line.replace(" ", "")
-        if not any(k.replace(" ", "") in flat for k in keys):
-            continue
-        d = _depth_from_line(line)
-        if d:
-            return d, line.strip()[:60], []
+    for group in groups:
+        for line in group:
+            flat = line.replace(" ", "")
+            if not any(k.replace(" ", "") in flat for k in keys):
+                continue
+            d = _depth_from_line(line)
+            if d:
+                return d, line.strip()[:60], []
     return None, None, []
 
 
@@ -1049,6 +1164,12 @@ def main():
         sys.exit(4)
 
     texts = grab_texts(report)
+    # 图纸文字单独落盘，交给校验脚本做「依据里写的做法是否都进了清单」的核对。
+    # 摩擦钉、U型钉这类只在剖面标注里的东西，方案全文一次都不提，
+    # 只查方案就会把它们当成多余项删掉——这是真踩过的坑。
+    drawing_text_path = os.path.join(raw, "drawing_text.txt")
+    with open(drawing_text_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(texts))
     depth, depth_src = find_depth(texts)
     # 坡率先在图上找；图纸只标了个别坑的坡率时，退到方案正文找。
     # 方案是专项设计，坡率写法比图纸自由，漏读会直接改变坡面面积。
@@ -1058,11 +1179,39 @@ def main():
         if slope is not None:
             slope_src = (slope_src or "")[:60]
 
+    # 图纸轮廓与方案尺寸表对一遍。PDF 转出来的 DWG 常把一个长坑拆成几段开放线，
+    # 闭合的那段只有一半，按图纸量会小一半；这时改用方案给的长宽建模，图纸只校核。
+    plan_pits = parse_plan_pits(plan_text)
+    use_plan = False
+    if plan_pits:
+        if not pits:
+            use_plan = True
+        else:
+            draw_p = sum(t[0]["length_mm"] / 1000.0 for t in pits)
+            plan_p = sum(2.0 * (L + W) for _, L, W in plan_pits)
+            if (len(pits) != len(plan_pits)
+                    or abs(draw_p - plan_p) / max(plan_p, 1.0) > 0.15):
+                use_plan = True
+    if use_plan:
+        geo = [{"label": n, "top": 2.0 * (L + W), "bottom": None, "src": "方案尺寸"}
+               for n, L, W in plan_pits]
+        draw_desc = "、".join("%.1fm" % (t[0]["length_mm"] / 1000.0) for t in pits) or "无闭合轮廓"
+        plan_desc = "、".join("%s %.0f×%.0fm" % (n, L, W) for n, L, W in plan_pits)
+        log.append("[gate] 图纸轮廓与方案尺寸表对不上（图纸 " + draw_desc
+                   + "，方案 " + plan_desc + "），按方案尺寸建模")
+    else:
+        geo = [{"label": pit_label(report, t[0], i) if len(pits) > 1 else "",
+                "top": t[0]["length_mm"] / 1000.0,
+                "bottom": (t[1]["length_mm"] / 1000.0) if t[1] else None,
+                "src": "图纸"}
+               for i, t in enumerate(pits, 1)]
+
     units = []
     sys_log = []
+    verify_failed = []
     missing = []
-    for i, (ptop, pbottom) in enumerate(pits, 1):
-        label = pit_label(report, ptop, i) if len(pits) > 1 else ""
+    for i, g in enumerate(geo, 1):
+        label = g["label"] if len(geo) > 1 else ""
         d_i, d_src, d_multi = (find_depth_for_plan(plan_text, label)
                                if plan_text and label else (None, None, []))
         if d_i is not None:
@@ -1070,26 +1219,28 @@ def main():
         else:
             d_i, depth_src_tag = depth, ("方案" if depth else None)
             d_multi = []
-        # 这个坑自己的支护形式：只看跟它有关的方案段落，避免相邻坑串味。
-        # 但方案常把深度写在前、共用做法写在后，那样的段落里一个做法词都没有，
-        # 这时必须回全文判，否则明明挂网喷浆的坑会被当成自然放坡。
+        # 方案列了「边坡支护方式」表的，直接按表判——那是设计结论。
         sec = section_text(plan_text, label) or plan_text
-        sysname, sys_basis = detect_system(sec)
-        if not ANY_SYS_PAT.search(sec):
-            sysname, sys_basis = detect_system(plan_text)
+        sysname, sys_basis = system_from_table(plan_text, label)
+        if not sysname:
+            # 没有表才看本坑段落：只看跟它有关的方案段落，避免相邻坑串味。
+            # 但方案常把深度写在前、共用做法写在后，那样的段落里一个做法词都没有，
+            # 这时必须回全文判，否则明明挂网喷浆的坑会被当成自然放坡。
+            sysname, sys_basis = detect_system(sec)
+            if not ANY_SYS_PAT.search(sec):
+                sysname, sys_basis = detect_system(plan_text)
         if not plan_text:
             sysname, sys_basis = "slope_mesh", "未提供方案，按图纸挂网喷浆计列"
         params = support_params(sec, d_i or 0, sysname, plan_text)
         params["system"] = sysname
         # 桩锚、钢板桩的桩间面是直的：坡率取 0，坡面斜长＝开挖深度。
         slope_i = 0.0 if sysname in ("anchor_pile", "sheet_pile") else slope
-        q = compute_quantities(ptop["length_mm"] / 1000.0,
-                               (pbottom["length_mm"] / 1000.0) if pbottom else None,
-                               d_i, slope_i, params)
+        q = compute_quantities(g["top"], g["bottom"], d_i, slope_i, params)
         if not q:
             missing.append(label or f"基坑{i}")
             continue
         q["depth_src"] = depth_src_tag
+        q["geo_src"] = g.get("src") or "图纸"
         q["depth_multi"] = d_multi
         q["system"] = sysname
         q["system_title"] = SYSTEM_TITLE.get(sysname, sysname)
@@ -1128,9 +1279,18 @@ def main():
         code, output = run("build_boq.py", "--config", config_path, "--output", xlsx_path)
         log.append(f"[5/5] 生成清单  exit={code}")
         if code == 0:
-            code2, output2 = run("verify_boq.py", xlsx_path, "--config", config_path)
-            verify_line = [ln for ln in output2.splitlines() if "PASS" in ln or "ERROR" in ln.upper()]
-            verify_line = verify_line[0] if verify_line else f"verify exit={code2}"
+            src_args = [drawing_text_path]
+            if plan_path and os.path.exists(plan_path):
+                src_args.append(plan_path)
+            code2, output2 = run("verify_boq.py", xlsx_path, "--config", config_path,
+                                 "--source", *src_args)
+            if code2 == 0:
+                hit = [ln for ln in output2.splitlines() if "PASS" in ln]
+                verify_line = hit[0] if hit else "PASS"
+            else:
+                fails = [ln.strip() for ln in output2.splitlines() if ln.startswith("FAIL")]
+                verify_line = f"FAIL {len(fails)} 项 — " + " ／ ".join(fails[:5])
+                verify_failed = fails
             log.append(f"      校验：{verify_line}")
         else:
             verify_line = "生成失败"
@@ -1219,6 +1379,11 @@ def main():
     if xlsx_name:
         print(f"\n清单：{os.path.join(out, xlsx_name)}")
     print(f"摘要文件：{summary_path}")
+    if verify_failed:
+        print("\n！！清单校验未通过，这份表不能交：")
+        for f in verify_failed:
+            print("  " + f)
+        print("改完重跑；不要靠人工在 Excel 里补，补了一次下次还会错。")
     print("以上摘要已完整输出到终端，不要再去读 summary.md 或其他文件。")
 
 

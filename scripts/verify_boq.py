@@ -34,8 +34,50 @@ REQUIRED_BOQ = ["基坑底排水沟", "坑顶道路边排水沟", "集水坑", "
                 "临边防护栏杆", "上下通道", "基坑边坡监测"]
 FACE_KW = ("坡面修整", "挂网", "喷射混凝土", "土钉", "钢板桩", "钻孔灌注桩", "冠梁", "锚索")
 
+# 依据源（图纸文字 + 方案正文）里写了什么做法，清单就必须有对应子目。
+# 这是防漏项的底线：设计写了摩擦钉、U型钉，清单漏掉一条，投标人就少报一项，
+# 现场干起来只能扯皮。反过来也防「只看方案就删掉图纸里真有的东西」。
+EVIDENCE = [
+    ("摩擦钉", ("摩擦钉", "土钉"), "图纸剖面标注「1φ6摩擦钉L=1.0m，间距1.5m」"),
+    ("U型钉", ("U型", "U形"), "图纸「点30 U型钉与面层连接结构详图」"),
+    ("泄水孔", ("泄水孔", "排水孔"), "方案 4.4.4 安装排水孔 3×3m 梅花形"),
+    ("挡水坎", ("挡水坎", "挡水土坎"), "方案 4.3.1 上口围挡根部 300高×400宽土体挡水坎"),
+    ("集水坑", ("集水坑", "集水井"), "方案 每30m设600×600×1000集水坑"),
+    ("排水沟", ("排水沟",), "方案 坑底300×300成品排水沟、硬化道路边排水沟"),
+    ("栏杆", ("栏杆", "防护栏"), "方案 临边1.2m防护栏杆"),
+    ("爬梯", ("爬梯", "上下通道", "人行通道"), "方案 上下人行爬梯 宽1.0m"),
+    ("监测", ("监测",), "方案 4.5 边坡监测"),
+    ("钢板网", ("挂网", "钢板网"), "图纸 6*10*1.2 钢板网挂网素喷"),
+    ("喷射混凝土", ("喷射混凝土", "喷浆", "素喷"), "图纸 60mm厚C20喷射混凝土"),
+    ("坡面修整", ("坡面修整", "修整"), "方案 4.4.2 坡面修整"),
+]
 
-def check(wb, expect=None):
+
+def check_evidence(source_text, names):
+    """依据源提到、清单却没有的做法，逐条报出来。"""
+    issues = []
+    if not source_text:
+        return issues
+    for key, accepts, why in EVIDENCE:
+        if key not in source_text:
+            continue
+        # 方案里常见的排除性表述（"不采用钢板桩"）不算要求
+        hit = False
+        for m in re.finditer(re.escape(key), source_text):
+            head = source_text[max(0, m.start() - 12):m.start()]
+            if re.search(r"不采用|不考虑|不设|取消|无需|不再", head):
+                continue
+            hit = True
+            break
+        if not hit:
+            continue
+        if not any(any(a in n for a in accepts) for n in names):
+            issues.append(f"[分部分项工程量清单] 依据里写了「{key}」（{why}），"
+                          f"清单却没有对应子目——漏项，必须补")
+    return issues
+
+
+def check(wb, expect=None, evidence=""):
     issues = []
     warns = []
 
@@ -94,6 +136,7 @@ def check(wb, expect=None):
             seqs = [ws.cell(r, 1).value for r in data_rows]
             if seqs != list(range(1, len(seqs) + 1)):
                 issues.append(f"[{sheet_name}] 序号不连续: {seqs}")
+            issues.extend(check_evidence(evidence, names))
 
         for r in data_rows:
             qty = ws.cell(r, 6).value
@@ -172,13 +215,22 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("xlsx")
     ap.add_argument("--config", help="pipeline 产出的 config.draft.json；给出时按识别结果逐条核")
+    ap.add_argument("--source", nargs="*", default=[],
+                    help="依据源文本（图纸文字、方案正文）；给出时核对依据里写的做法是否都进了清单")
     args = ap.parse_args()
     expect = None
     if args.config:
         with open(args.config, encoding="utf-8") as fh:
             expect = (json.load(fh) or {}).get("check")
+    evidence = ""
+    for p in args.source:
+        try:
+            with open(p, encoding="utf-8", errors="replace") as fh:
+                evidence += fh.read() + "\n"
+        except OSError:
+            pass
     wb = openpyxl.load_workbook(args.xlsx)
-    issues, warns = check(wb, expect)
+    issues, warns = check(wb, expect, evidence)
     for w in warns:
         print(f"WARN  {w}")
     for i in issues:
