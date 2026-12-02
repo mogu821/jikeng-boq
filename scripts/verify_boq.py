@@ -15,6 +15,7 @@ Usage:
     python verify_boq.py 招标清单.xlsx
 """
 import argparse
+import json
 import re
 import sys
 
@@ -26,13 +27,13 @@ except ImportError:
 
 REQUIRED = ["分部分项工程量清单", "措施项目清单", "工程量计算书", "编制说明"]
 
-# 分部分项必须出现的子目：每坑一项的护坡三项 + 全局十项
-REQUIRED_BOQ = ["坡面修整", "钢板网铺设", "喷射混凝土护坡", "土钉", "U型固定钉", "泄水孔",
+# 没有 config 时的兜底口径（放坡挂网喷浆这一种形式）；给了 --config 就按识别结果逐条核
+REQUIRED_BOQ = ["坡面修整", "挂网", "喷射混凝土护坡", "土钉", "U型固定钉", "泄水孔",
                 "基坑底排水沟", "坑顶道路边排水沟", "集水坑", "挡水坎", "临边防护栏杆",
                 "上下通道", "基坑边坡监测"]
 
 
-def check(wb):
+def check(wb, expect=None):
     issues = []
     warns = []
 
@@ -63,18 +64,33 @@ def check(wb):
         # 分部分项：子目一条不能少、编码唯一、序号连续
         if sheet_name == "分部分项工程量清单":
             names = [str(ws.cell(r, 3).value or "") for r in data_rows]
-            for req in REQUIRED_BOQ:
-                if not any(req in n for n in names):
-                    issues.append(f"[{sheet_name}] 缺少子目「{req}」——清单不全")
             codes = [str(ws.cell(r, 2).value or "") for r in data_rows]
+            if expect and expect.get("items"):
+                # 按本次识别出的支护形式逐条核，不套固定清单：
+                # 各坑形式不同，该出的子目就不同，条数跟着变
+                pairs = list(zip(codes, names))
+                for code, name in expect["items"]:
+                    if (code, name) not in pairs:
+                        issues.append(f"[{sheet_name}] 缺少子目「{name}」({code})——识别到应出而未出")
+                if len(data_rows) != len(expect["items"]):
+                    issues.append(f"[{sheet_name}] 实出 {len(data_rows)} 条，"
+                                  f"按识别结果应为 {len(expect['items'])} 条")
+            else:
+                for req in REQUIRED_BOQ:
+                    if not any(req in n for n in names):
+                        issues.append(f"[{sheet_name}] 缺少子目「{req}」——清单不全")
+                if len(data_rows) < len(REQUIRED_BOQ):
+                    issues.append(f"[{sheet_name}] 仅 {len(data_rows)} 条，少于模板 {len(REQUIRED_BOQ)} 条")
+            # 不论什么支护形式，排水、防护、监测都必须有
+            for kw in ("基坑底排水沟", "挡水坎", "临边防护栏杆", "基坑边坡监测"):
+                if not any(kw in n for n in names):
+                    issues.append(f"[{sheet_name}] 缺少通用子目「{kw}」——每个基坑都要有")
             dup = sorted({c for c in codes if codes.count(c) > 1})
             if dup:
                 issues.append(f"[{sheet_name}] 项目编码重复: {dup}")
             seqs = [ws.cell(r, 1).value for r in data_rows]
             if seqs != list(range(1, len(seqs) + 1)):
                 issues.append(f"[{sheet_name}] 序号不连续: {seqs}")
-            if len(data_rows) < len(REQUIRED_BOQ):
-                issues.append(f"[{sheet_name}] 仅 {len(data_rows)} 条，少于模板 {len(REQUIRED_BOQ)} 条")
 
         for r in data_rows:
             qty = ws.cell(r, 6).value
@@ -151,9 +167,14 @@ def check(wb):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("xlsx")
+    ap.add_argument("--config", help="pipeline 产出的 config.draft.json；给出时按识别结果逐条核")
     args = ap.parse_args()
+    expect = None
+    if args.config:
+        with open(args.config, encoding="utf-8") as fh:
+            expect = (json.load(fh) or {}).get("check")
     wb = openpyxl.load_workbook(args.xlsx)
-    issues, warns = check(wb)
+    issues, warns = check(wb, expect)
     for w in warns:
         print(f"WARN  {w}")
     for i in issues:

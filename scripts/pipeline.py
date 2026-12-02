@@ -34,6 +34,14 @@ DEPTH_PAT = re.compile(r"深\s*度?\s*[:：=]?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:m|�
 SLOPE_PAT = re.compile(r"1\s*[:：]\s*(0\.\d+|\.\d+|\d+\.\d+)")
 NUM_PAT = re.compile(r"([0-9]+(?:\.[0-9]+)?)")
 
+
+class SafeDict(dict):
+    """格式化占位符时缺键不崩，原样保留 {key}：一眼能看出哪个参数没读到。"""
+
+    def __missing__(self, key):
+        return "{" + key + "}"
+
+
 # 图框、图签这类闭合线周长动辄几百米，长得最像基坑，必须排除
 FRAME_PAT = re.compile(r"PUB_|TITLE|图框|图签|会签|外框|边框|FRAME|BORDER|SEAL", re.I)
 # 建筑/总图构件，同样不是基坑
@@ -164,10 +172,199 @@ def pit_label(report, top, index):
     return best[1] if best else f"基坑{index}"
 
 
-def compute_quantities(top_m, bottom_m, depth, slope):
-    """几何输入 → 清单要用的量。缺关键输入就不算，不拿默认值凑数。"""
+# ---------------- 支护形式识别 ----------------
+# 同一项目里几个基坑很少是同一个做法：浅坑自然放坡、深坑土钉墙、
+# 临市政路一侧桩锚。形式不同，子目就不同，条数跟着变。
+# 拿一套「修坡+挂网+喷浆」套所有坑，深坑会整块漏掉土钉注浆、桩、锚索。
+SYSTEM_TITLE = {
+    "dia_wall": "地下连续墙",
+    "smw": "型钢水泥土搅拌墙",
+    "sheet_pile": "钢板桩支护",
+    "anchor_pile": "桩锚支护",
+    "soil_nail": "土钉墙",
+    "slope_mesh": "放坡挂网喷射混凝土",
+    "slope_only": "自然放坡",
+}
+
+# 顺序即优先级：结构支护 > 土钉墙 > 挂网 > 纯放坡
+SYSTEM_RULES = [
+    ("dia_wall", re.compile(r"地下连续墙|地连墙|导墙")),
+    ("smw", re.compile(r"SMW|水泥土搅拌桩|三轴搅拌|劲性复合")),
+    ("sheet_pile", re.compile(r"钢板桩|拉森|型钢桩")),
+    ("anchor_pile", re.compile(r"灌注桩|排桩|护坡桩|支护桩|桩锚|预应力锚索|冠梁")),
+    ("soil_nail", re.compile(r"土钉墙|土钉|注浆锚管|锚管")),
+    ("slope_mesh", re.compile(r"挂网|喷射混凝土|喷浆|钢板网|钢筋网|抹面")),
+]
+
+BAR_KG = {16: 1.578, 18: 1.998, 20: 2.466, 22: 2.984, 25: 3.853, 28: 4.834, 32: 6.313}
+
+# 段落里出现任何一个，就说明这一坑自己写了做法，不必回头翻全文
+ANY_SYS_PAT = re.compile(
+    r"土钉|锚管|锚索|锚杆|灌注桩|排桩|冠梁|钢板桩|拉森|地下连续墙|"
+    r"挂网|喷射|喷浆|钢板网|钢筋网|钢丝网|放坡|抹面|支护")
+
+
+def section_text(plan_text, label, span=10):
+    """取方案里属于这个坑的那一段。
+
+    从本坑那一行开始，遇到下一个别的楼名就截断——否则上一坑写的「土钉墙」
+    会被带进来，把明明放坡的坑判成土钉墙，凭空多出成孔、注浆、钢筋一堆子目。
+    """
+    if not plan_text:
+        return ""
+    if not label:
+        return plan_text
+    lines = plan_text.splitlines()
+    key = label.replace(" ", "")
+    idx = [i for i, ln in enumerate(lines) if key and key in ln.replace(" ", "")]
+    if not idx:
+        base = re.search(r"\d+", label)
+        if base:
+            idx = [i for i, ln in enumerate(lines)
+                   if base.group(0) in ln and ("坑" in ln or "楼" in ln)]
+    if not idx:
+        return ""
+    start = idx[0]
+    out = []
+    for j in range(start, min(len(lines), start + span)):
+        ln = lines[j]
+        if j > start and BUILDING_PAT.search(ln) and key not in ln.replace(" ", ""):
+            break
+        out.append(ln)
+    return "\n".join(out)
+
+
+def detect_system(text):
+    """按关键词判支护形式，返回 (代码, 依据片段)。判不出给自然放坡。"""
+    if not text:
+        return "slope_only", "无方案文本"
+    for name, pat in SYSTEM_RULES:
+        m = pat.search(text)
+        if m:
+            lo = max(0, m.start() - 20)
+            return name, text[lo: m.end() + 30].replace("\n", " ").strip()
+    return "slope_only", "方案未提支护形式"
+
+
+def _num(pat, text, default=None, lo=None, hi=None):
+    m = re.search(pat, text or "")
+    if not m:
+        return default, False
+    try:
+        v = float(m.group(1))
+    except (TypeError, ValueError):
+        return default, False
+    if lo is not None and v < lo:
+        return default, False
+    if hi is not None and v > hi:
+        return default, False
+    return v, True
+
+
+def support_params(text, depth=0.0, system="slope_mesh", fallback=""):
+    """从这一坑的方案段落里抠支护参数。
+
+    抠不到才用行业惯用值，而且只在该形式真正用到这个参数时才记假设——
+    放坡挂网的项目里报一句「锚索长取20m」，只会让人以为哪里读错了。
+    fallback 是全文：段落里没写的通用参数（喷层厚度、泄水孔间距）从全文补。
+    """
+    p, assumed = {}, []
+    own = text or ""
+    text = own + "\n" + (fallback or "")
+    need_nail = system == "soil_nail"
+    need_anchor = system == "anchor_pile"
+
+    thk, ok = _num(r"(?:喷射混凝土|喷层|面层|喷浆)[^0-9]{0,12}(\d{2,3})\s*mm", text, None, 30, 300)
+    if not ok:
+        thk, ok = _num(r"厚(?:度)?\s*(\d{2,3})\s*mm", text, None, 30, 300)
+    if not ok:
+        thk, ok = _num(r"(?:C\d{2}|混凝土)[^0-9]{0,6}(\d{2,3})\s*mm", text, None, 30, 300)
+    if not ok:
+        thk = 60
+        assumed.append("喷层厚度取60mm")
+    p["thk"] = int(thk)
+
+    # 网片类型先看本坑段落，再看全文，最后按形式给默认。
+    # 土钉墙的网必须跟土钉端头焊接，只能是钢筋网，不会是钢板网——
+    # 拿全文里的"钢板网"套到土钉墙上，是典型串味。
+    if "钢板网" in own:
+        p["mesh"], p["mesh_short"] = "成品钢板网，网孔60mm×100mm、丝径1.2mm", "钢板网"
+    elif "钢丝网" in own:
+        p["mesh"], p["mesh_short"] = "热镀锌钢丝网，网孔20mm×20mm、丝径1.0mm", "钢丝网"
+    elif "钢筋网" in own or re.search(r"φ\s*6\s*@?\s*200", own):
+        p["mesh"], p["mesh_short"] = "HPB300 φ6@200×200 绑扎钢筋网", "钢筋网"
+    elif system == "soil_nail":
+        p["mesh"], p["mesh_short"] = "HPB300 φ6@200×200 绑扎钢筋网", "钢筋网"
+    elif "钢板网" in text:
+        p["mesh"], p["mesh_short"] = "成品钢板网，网孔60mm×100mm、丝径1.2mm", "钢板网"
+    elif "钢筋网" in text:
+        p["mesh"], p["mesh_short"] = "HPB300 φ6@200×200 绑扎钢筋网", "钢筋网"
+    else:
+        p["mesh"], p["mesh_short"] = "成品钢板网，网孔60mm×100mm、丝径1.2mm", "钢板网"
+        assumed.append("网片按钢板网")
+
+    sp, ok = _num(r"(?:间距|@)\s*(\d+(?:\.\d+)?)\s*[m米]?\s*[×xX]", text, None, 0.5, 5)
+    if not ok:
+        sp = 1.5
+        if need_nail:
+            assumed.append("土钉间距取1.5m")
+    p["nail_sp"] = sp
+
+    nl, ok = _num(r"(?:土钉|锚管)[^0-9]{0,12}(?:长|L)\s*=?\s*(\d+(?:\.\d+)?)", text, None, 1.5, 30)
+    if not ok:
+        nl = max(6.0, round(depth * 1.2, 1))
+        if need_nail:
+            assumed.append(f"土钉长取{nl}m")
+    p["nail_l"] = nl
+
+    bar, ok = _num(r"[φΦ]\s*(\d{2})(?![0-9])", text, None, 12, 40)
+    if not ok:
+        bar = 20
+        if need_nail:
+            assumed.append("土钉钢筋按φ20")
+    p["bar"] = int(bar)
+
+    al, ok = _num(r"(?:锚索|锚杆)[^0-9]{0,12}(?:长|L)\s*=?\s*(\d+(?:\.\d+)?)", text, None, 5, 60)
+    if not ok:
+        al = 20.0
+        if need_anchor:
+            assumed.append("锚索长取20m")
+    p["anchor_l"] = al
+
+    asp, ok = _num(r"锚索[^0-9]{0,10}间距\s*(\d+(?:\.\d+)?)", text, None, 0.8, 8)
+    if not ok:
+        asp = 3.0
+        if need_anchor:
+            assumed.append("锚索间距取3.0m")
+    p["anchor_sp"] = asp
+
+    pd, ok = _num(r"桩径[^0-9]{0,4}[φΦ]?\s*(\d{3,4})", text, None, 300, 2000)
+    if not ok:
+        pd = 800
+        if need_anchor:
+            assumed.append("桩径取800mm")
+    p["pile_d"] = int(pd)
+
+    psp, ok = _num(r"桩间距[^0-9]{0,4}(\d+(?:\.\d+)?)", text, None, 0.5, 4)
+    if not ok:
+        psp = 1.2
+        if need_anchor:
+            assumed.append("桩间距取1.2m")
+    p["pile_sp"] = psp
+    p["assumed"] = assumed
+    return p
+
+
+def compute_quantities(top_m, bottom_m, depth, slope, params=None):
+    """几何 + 支护参数 → 清单要用的量。缺关键输入就不算，不拿默认值凑数。
+
+    两套钉必须分开算，这是最容易出错的地方：
+      挂网固定钉（摩擦钉）是满堂布置 @1.5×1.5，根数 = 面积 ÷ 2.25；
+      受力土钉是按排布打入的，根数 = 排数 × 每排根数，不是面积除出来。
+    """
     if not top_m or not depth:
         return {}
+    p = params or {}
     q = {"top": round(top_m, 2)}
     if bottom_m:
         q["bottom"] = round(bottom_m, 2)
@@ -184,9 +381,55 @@ def compute_quantities(top_m, bottom_m, depth, slope):
     q["slope"] = slope or 0.75
     q["slant"] = depth * math.sqrt(1 + q["slope"] ** 2)
     q["area"] = q["avg"] * q["slant"]
-    q["shotcrete"] = q["area"] * 0.06
+
+    thk = p.get("thk") or 60
+    q["thk"] = thk
+    q["thk_min"] = max(40, int(thk * 0.8))
+    q["mesh"] = p.get("mesh") or "HPB300 φ6@200×200 绑扎钢筋网"
+    q["mesh_short"] = p.get("mesh_short") or "钢筋网"
+    # 桩间土面只占坡面的一小条：桩身占了 桩径/桩间距，剩下的才是要挂网喷浆的
+    _pd = p.get("pile_d") or 800
+    _psp = p.get("pile_sp") or 1.2
+    q["pile_face"] = round(q["area"] * max(0.1, 1 - (_pd / 1000.0) / _psp), 2)
+    # 桩锚的喷射量只喷在桩间，不是整个坡面
+    face = q["pile_face"] if p.get("system") == "anchor_pile" else q["area"]
+    q["shotcrete"] = face * thk / 1000.0
+
     q["nails"] = round(q["area"] / 2.25)
     q["weep"] = round(q["area"] / 9)
+
+    nail_sp = p.get("nail_sp") or 1.5
+    nail_l = p.get("nail_l") or max(6.0, round(depth * 1.2, 1))
+    bar = p.get("bar") or 20
+    q["nail_sp"] = nail_sp
+    q["nail_l"] = nail_l
+    q["bar"] = bar
+    q["bar_kg"] = BAR_KG.get(bar, 2.466)
+    q["nail_rows"] = max(1, int(math.ceil(depth / nail_sp)))
+    q["nail_per_row"] = max(3, int(round(q["top"] / nail_sp)))
+    q["nail_cnt"] = q["nail_rows"] * q["nail_per_row"]
+    q["nail_hole"] = round(q["nail_cnt"] * nail_l, 2)
+    q["nail_steel"] = round(q["nail_hole"] * q["bar_kg"] / 1000.0, 4)
+    q["nail_grout"] = round(math.pi * 0.05 ** 2 * q["nail_hole"] * 1.2, 4)
+
+    asp = p.get("anchor_sp") or 3.0
+    al = p.get("anchor_l") or 20.0
+    q["anchor_sp"] = asp
+    q["anchor_l"] = al
+    q["anchor_rows"] = max(1, int(math.ceil(depth / asp)))
+    q["anchor_per_row"] = max(2, int(round(q["top"] / asp)))
+    q["anchor_cnt"] = q["anchor_rows"] * q["anchor_per_row"]
+    q["anchor_len"] = round(q["anchor_cnt"] * al, 2)
+
+    psp = p.get("pile_sp") or 1.2
+    q["pile_d"] = p.get("pile_d") or 800
+    q["pile_sp"] = psp
+    q["pile_cnt"] = max(4, int(round(q["top"] / psp)))
+    q["pile_len"] = round(q["pile_cnt"] * (depth + 6), 2)
+    q["cap_vol"] = round(q["top"] * 0.8 * 0.6, 3)
+
+    q["sheet_w"] = round(q["top"] / 0.4 * (depth + 6) * 76.1 / 1000.0, 3)
+    q["waler_w"] = round(q["top"] * 0.172 * max(1, int(math.ceil(depth / 4.0))), 3)
     return q
 
 
@@ -247,8 +490,8 @@ def build_config(base, units, slope, project_name, drawing_name="", plan_name=""
                  plan_text=""):
     """把每个基坑算好的量灌进配置。
 
-    清单按「每坑重复项 + 全局项」两类展开：护坡三项每坑一条，钉、孔、排水、
-    防护、监测全局一条。全项十四条模板、两坑即十六条，一条不少。
+    清单按「每坑按自身支护形式展开 + 全局项」组织：护坡、土钉、桩锚各项每坑各出，
+    钉、孔、排水、防护、监测按需全局出一条。条数随形式与坑数变，不做统一套用。
     计算结果列直接写数值，不写公式：openpyxl 存公式不存计算结果，
     打开的人看到一片空白，招标清单发出空白工程量等于废表。
     """
@@ -268,18 +511,36 @@ def build_config(base, units, slope, project_name, drawing_name="", plan_name=""
 
     multi = len(units) > 1
     pending = []
+    systems = base.get("support_systems", {})
 
     # ---- 全局量 ----
     area_total = sum(q.get("area") or 0 for _, q in units)
     top_total = sum(q.get("top") or 0 for _, q in units)
     bottom_total = sum((q.get("bottom") or q.get("top") or 0) for _, q in units)
-    nails = int(round(area_total / 2.25)) if area_total else 0
-    weep = int(round(area_total / 9.0)) if area_total else 0
     sump = int(bottom_total / 30) + 1 if bottom_total else 0
     ladder = sum(max(2, int((q.get("top") or 0) / 50) + 1) for _, q in units) if units else 0
-    agg = {"area_total": area_total, "top_total": round(top_total, 2),
-           "bottom_total": round(bottom_total, 2), "nails": nails, "weep": weep,
-           "sump": sump, "ladder": ladder, "lump": 1}
+
+    def _sum(key):
+        return sum(q.get(key) or 0 for _, q in units)
+
+    # 摩擦钉、U型钉只属于挂网放坡。土钉墙的网片直接焊在土钉端头上，
+    # 不另设这两项；把它们并进全局会让土钉墙项目凭空多出上千根假钉。
+    mesh_pits = [(l, q) for l, q in units if q.get("system") == "slope_mesh"]
+    mesh_area = sum(q.get("area") or 0 for _, q in mesh_pits)
+    # 钉、孔按合计面积一次取整。分坑各自四舍五入再相加会差几个，
+    # 招标清单的量要能对上总面积反算，差一个都是硬伤。
+    nails = int(round(mesh_area / 2.25)) if mesh_area else 0
+    agg = {"area_total": round(area_total, 4), "top_total": round(top_total, 2),
+           "bottom_total": round(bottom_total, 2), "nails": nails,
+           "weep": int(round(area_total / 9.0)) if area_total else 0,
+           "sump": sump, "ladder": ladder, "lump": 1,
+           "shot_vol": round(_sum("shotcrete"), 4),
+           "nail_cnt": int(_sum("nail_cnt")), "nail_hole": round(_sum("nail_hole"), 2),
+           "nail_steel": round(_sum("nail_steel"), 4), "nail_grout": round(_sum("nail_grout"), 4),
+           "anchor_cnt": int(_sum("anchor_cnt")), "anchor_len": round(_sum("anchor_len"), 2),
+           "pile_cnt": int(_sum("pile_cnt")), "pile_len": round(_sum("pile_len"), 2),
+           "cap_vol": round(_sum("cap_vol"), 3),
+           "sheet_w": round(_sum("sheet_w"), 3), "waler_w": round(_sum("waler_w"), 3)}
 
     # ---- 工程量计算书：每坑一组，末尾一组全局 ----
     calc_rows, seq = [], 0
@@ -289,8 +550,9 @@ def build_config(base, units, slope, project_name, drawing_name="", plan_name=""
         seq += 1
         calc_rows.append([seq, name, v1, v2, expr, result, unit, src])
 
-    for i, (label, q) in enumerate(units):
+    for label, q in units:
         pre = label or ""
+        sysname = q.get("system") or "slope_only"
         top = round(q.get("top") or 0, 2)
         add(f"{pre}基坑上口周长", top, None, "图纸基坑轮廓图层上口线量取", top, "m", "图纸平面")
         if q.get("bottom"):
@@ -301,21 +563,67 @@ def build_config(base, units, slope, project_name, drawing_name="", plan_name=""
         add(f"{pre}平均周长", None, None, "(上口周长+下口周长)/2",
             round(q.get("avg") or 0, 2), "m", "计算")
         add(f"{pre}开挖深度", round(q.get("depth") or 0, 2), None,
-            q.get("depth_src") or "方案表", round(q.get("depth") or 0, 2), "m", "方案")
-        if i == 0:
-            add("边坡坡率", q.get("slope"), None,
-                f"土质边坡 1:{q.get('slope')}，岩质 1:0.3", q.get("slope"), "—", "图纸标注")
+            q.get("depth_src") or "方案", round(q.get("depth") or 0, 2), "m", "方案")
+        add(f"{pre}边坡坡率", q.get("slope"), None,
+            f"土质边坡 1:{q.get('slope')}，岩质 1:0.3", q.get("slope"), "—", "图纸标注")
         add(f"{pre}坡面斜长", None, None,
             f"深度×√(1+{q.get('slope')}²)", round(q.get("slant") or 0, 4), "m", "计算")
         add(f"{pre}坡面面积", None, None, "平均周长×坡面斜长",
             round(q.get("area") or 0, 4), "m²", "计算")
 
+        if sysname in ("slope_mesh", "soil_nail", "slope_only"):
+            add(f"{pre}喷层厚度", q.get("thk"), None, "方案面层做法", q.get("thk"), "mm", "方案")
+            add(f"{pre}喷射混凝土量", None, None, f"坡面面积×{q.get('thk')}mm",
+                round(q.get("shotcrete") or 0, 4), "m³", "计算")
+        if sysname == "anchor_pile":
+            add(f"{pre}喷层厚度", q.get("thk"), None, "方案面层做法", q.get("thk"), "mm", "方案")
+            add(f"{pre}桩间喷浆面积", None, None,
+                f"坡面面积×(1−桩径{q.get('pile_d')}mm÷桩间距{q.get('pile_sp')}m)",
+                round(q.get("pile_face") or 0, 2), "m²", "计算")
+            add(f"{pre}桩间喷浆混凝土量", None, None, f"桩间面积×{q.get('thk')}mm",
+                round(q.get("shotcrete") or 0, 4), "m³", "计算")
+        if sysname == "soil_nail":
+            add(f"{pre}土钉排数", None, None,
+                f"深度÷间距{q.get('nail_sp')}m 向上取整", q.get("nail_rows"), "排", "计算")
+            add(f"{pre}每排土钉根数", None, None,
+                f"上口周长÷间距{q.get('nail_sp')}m 取整", q.get("nail_per_row"), "根", "计算")
+            add(f"{pre}土钉总根数", None, None, "排数×每排根数", q.get("nail_cnt"), "根", "计算")
+            add(f"{pre}土钉总进尺", None, None, f"总根数×长{q.get('nail_l')}m",
+                round(q.get("nail_hole") or 0, 2), "m", "计算")
+            add(f"{pre}土钉钢筋重量", None, None,
+                f"总进尺×φ{q.get('bar')}单重{q.get('bar_kg')}kg/m",
+                round(q.get("nail_steel") or 0, 4), "t", "计算")
+            add(f"{pre}土钉注浆量", None, None, "孔径φ100，体积×充盈系数1.2",
+                round(q.get("nail_grout") or 0, 4), "m³", "计算")
+        if sysname == "anchor_pile":
+            add(f"{pre}排桩根数", None, None,
+                f"上口周长÷桩间距{q.get('pile_sp')}m 取整", q.get("pile_cnt"), "根", "计算")
+            add(f"{pre}排桩总长", None, None,
+                f"桩数×(深{q.get('depth')}+嵌固6)m", round(q.get("pile_len") or 0, 2), "m", "计算")
+            add(f"{pre}冠梁体积", None, None, "上口周长×0.8×0.6",
+                round(q.get("cap_vol") or 0, 3), "m³", "计算")
+            add(f"{pre}锚索排数", None, None,
+                f"深度÷间距{q.get('anchor_sp')}m 向上取整", q.get("anchor_rows"), "排", "计算")
+            add(f"{pre}锚索根数", None, None,
+                f"排数×每排{q.get('anchor_per_row')}根", q.get("anchor_cnt"), "根", "计算")
+            add(f"{pre}锚索总长", None, None, f"根数×长{q.get('anchor_l')}m",
+                round(q.get("anchor_len") or 0, 2), "m", "计算")
+            add(f"{pre}腰梁重量", None, None, "H400×400 172kg/m×道数×上口周长",
+                round(q.get("waler_w") or 0, 3), "t", "计算")
+        if sysname == "sheet_pile":
+            add(f"{pre}钢板桩重量", None, None, "拉森Ⅳ 76.1kg/m×延米×(深+6)",
+                round(q.get("sheet_w") or 0, 3), "t", "计算")
+            add(f"{pre}围檩及支撑重量", None, None, "H400 172kg/m×道数×上口周长",
+                round(q.get("waler_w") or 0, 3), "t", "计算")
+
     add("坡面面积合计", None, None, "各基坑坡面面积之和", round(area_total, 4), "m²", "计算")
-    add("C20喷射混凝土量", None, None, "坡面面积合计×0.06m",
-        round(area_total * 0.06, 4), "m³", "图纸60mm厚")
-    add("φ6摩擦钉数量", None, None, "坡面面积÷(1.5×1.5) 取整", nails, "根", "图纸@1.5m")
-    add("φ6 U型固定钉数量", None, None, "坡面面积÷(1.5×1.5) 取整", nails, "根", "图纸@1.5m")
-    add("φ50泄水孔数量", None, None, "坡面面积÷(3×3) 取整，3m×3m梅花形", weep, "个", "方案")
+    if agg["shot_vol"] > 0:
+        add("喷射混凝土量合计", None, None, "各基坑喷射量之和", agg["shot_vol"], "m³", "计算")
+    if nails:
+        add("φ6摩擦钉数量", None, None, "挂网坡面面积÷(1.5×1.5) 取整", nails, "根", "图纸@1.5m")
+        add("φ6 U型固定钉数量", None, None, "同摩擦钉布置密度", nails, "根", "图纸@1.5m")
+    if agg["weep"] > 0:
+        add("φ50泄水孔数量", None, None, "坡面面积÷(3×3) 取整，3m×3m梅花形", agg["weep"], "个", "方案")
     add("基坑底排水沟长度", None, None, "各基坑下口周长合计", round(bottom_total, 2), "m", "图纸/方案")
     add("坑顶道路边排水沟长度", None, None, "各基坑上口周长合计", round(top_total, 2), "m", "图纸/方案")
     add("集水坑数量", None, None, "坑底排水沟每30m设1座，两端各计1座", sump, "座", "方案")
@@ -324,67 +632,99 @@ def build_config(base, units, slope, project_name, drawing_name="", plan_name=""
     add("上下通道数量", None, None, "上口周长每50m 1座，且每基坑不少于2座", ladder, "座", "方案")
     cfg["calc_rows"] = calc_rows
 
-    # ---- 分部分项：每坑重复项先展开，再全局项；编码按前缀连续 ----
-    tmpl_items = list(cfg.get("boq_items", []))
+    # ---- 分部分项：逐坑按各自的支护形式展开，再并全局项；编码按前缀连续 ----
     items, counters = [], {}
+    seen_global = set()
 
     def code_for(stem):
         counters[stem] = counters.get(stem, 0) + 1
         return f"{stem}{counters[stem]:03d}"
 
     def qty_of(key, q):
-        if key == "area":
-            return round(q.get("area") or 0, 2) or None
+        if q and q.get(key) is not None:
+            v = q[key]
+            return round(v, 2) if isinstance(v, float) else v
         return agg.get(key)
 
+    def emit(t, fmt, q):
+        try:
+            name = t["name"].format_map(fmt)
+            feature = t["feature"].format_map(fmt)
+            note = t["note"].format_map(fmt)
+        except (KeyError, ValueError, IndexError) as exc:
+            raise ValueError(
+                f"清单项「{t.get('name')}」占位符填不进去：{exc}；"
+                f"该行可用键 {sorted(k for k in fmt if not str(k).startswith('_'))}") from exc
+        items.append([code_for(t["stem"]), name, feature, t["unit"], qty_of(t["qty"], q), note])
+
     for label, q in units:
-        for t in tmpl_items:
-            if t.get("scope") != "per_pit":
+        sysname = q.get("system") or "slope_only"
+        spec = systems.get(sysname) or systems.get("slope_mesh") or {}
+        fmt = SafeDict(q)
+        fmt["label"] = label or "本"
+        for t in spec.get("per_pit", []):
+            item = dict(t)
+            if item.get("name_tpl") and label:
+                item["name"] = item["name_tpl"]
+            emit(item, fmt, q)
+
+    # 全局项：同一子目跨坑只出一条（泄水孔在土钉墙和放坡里都有），量取全项目合计
+    for label, q in units:
+        sysname = q.get("system") or "slope_only"
+        spec = systems.get(sysname) or {}
+        for t in spec.get("global", []):
+            key = (t["stem"], t["name"])
+            if key in seen_global:
                 continue
-            fmt = dict(q)
-            fmt["label"] = label or "本"
-            if label and t.get("name_tpl"):
-                item_name = t["name_tpl"].format(**fmt)
-            else:
-                item_name = f"{t['name']}（{label}）" if label else t["name"]
-            items.append([code_for(t["stem"]), item_name,
-                          t["feature"].format(**fmt), t["unit"], qty_of(t["qty"], q),
-                          t["note"].format(**fmt)])
-    for t in tmpl_items:
-        if t.get("scope") != "global":
+            seen_global.add(key)
+            fmt = SafeDict(agg)
+            fmt["label"] = ""
+            emit(t, fmt, {})
+    for t in base.get("common_global", []):
+        key = (t["stem"], t["name"])
+        if key in seen_global:
             continue
-        fmt = dict(agg)
+        seen_global.add(key)
+        fmt = SafeDict(agg)
         fmt["label"] = ""
-        items.append([code_for(t["stem"]), t["name"], t["feature"].format(**fmt),
-                      t["unit"], qty_of(t["qty"], {}), t["note"].format(**fmt)])
+        emit(t, fmt, {})
     cfg["boq_items"] = items
 
     # ---- 编制说明 ----
     depth_desc = "、".join(f"{l or '基坑'} {q.get('depth')}m" for l, q in units)
+    sys_desc = "、".join(
+        f"{l or '主基坑'}按{q.get('system_title') or SYSTEM_TITLE.get(q.get('system'), '自然放坡')}"
+        for l, q in units)
+    scope = "、".join(dict.fromkeys(
+        re.sub(r"（[^）]*）", "", it[1]).strip() for it in items))
+    slopes = sorted({q.get("slope") for _, q in units if q.get("slope")})
+    slope_desc = "、".join(f"1:{s}" for s in slopes) or f"1:{slope or 0.75}"
+    same_slope = len(slopes) <= 1
     cfg["notes"] = [
         ["一、编制依据", f"1. {basis[0]}；2. {basis[1]}；3. GB50854-2013《房屋建筑与装饰工程工程量计算规范》、"
                         "GB50497-2019《建筑基坑工程监测技术标准》、JGJ120-2012《建筑基坑支护技术规程》。"],
         ["二、计量口径", "图纸模型空间坐标单位为 mm，按 1:1 实尺量取。坡面面积＝（基坑上口周长＋下口周长）÷2 × 坡面斜长；"
-                        f"1:{slope or 0.75} 坡率对应斜长系数 {math.sqrt(1 + (slope or 0.75) ** 2):.4f}。开挖深度：{depth_desc}。"],
-        ["三、重要差异说明", "施工方案材料表所列面积多为开挖面积或直接套用的估算值，与图纸坡面实算不符。"
+                        f"坡率取值 {slope_desc}，斜长系数按各坑实际坡率分别计算。开挖深度：{depth_desc}。"],
+        ["三、支护形式", f"各基坑支护形式：{sys_desc}。不同形式按各自子目分别列项，"
+                        "不做统一套用；同一项目内形式不同时，清单条数随形式增减。"],
+        ["四、重要差异说明", "施工方案材料表所列面积多为开挖面积或直接套用的估算值，与图纸坡面实算不符。"
                             "本清单按图纸几何实算工程量，不采用方案材料表数量；方案与图纸尺寸冲突时以图纸为准。"],
-        ["四、承包范围", "本清单含：坡面修整、钢板网铺设、喷射混凝土护坡（含养护）、摩擦钉、U型钉、泄水孔、"
-                        "基坑底排水沟、坑顶道路边排水沟、集水坑、挡水坎、临边防护栏杆、上下通道、基坑边坡监测。"
-                        "不含：土方开挖及外运、灌注桩、桩间土开挖、垫层、灰土换填、主体结构，上述内容另行发包。"],
-        ["五、坡度取值", f"图纸标注土质边坡 1:{slope or 0.75}、岩质边坡 1:0.3。清单按 1:{slope or 0.75} 综合计列；"
-                        "岩质段实际坡面面积小于综合值，结算时按现场实际坡率分区计量调整。"],
-        ["六、报价要求", "综合单价包含人工、材料、机械、管理费、利润及风险费用。坡面修整、钢板网铺设、喷射混凝土护坡"
-                        "按同一坡面展开面积分别列项、工程量相同，投标人应分别报价，不得重复计量；"
-                        "摩擦钉、U型钉、泄水孔单列计价，不含在护坡各项单价内。规费、税金按现行规定另行计取。"],
-        ["七、工程量追溯", "所有工程量的计算式、输入参数及结果详见「工程量计算书」；该表结果直接驱动"
-                          "「分部分项工程量清单」的工程量列，可逐项复核。"],
-        ["八、清单拆分说明", "原「喷射混凝土护坡」综合项拆分为坡面修整、钢板网铺设、喷射混凝土护坡（含养护）三项，"
-                            "各自按坡面展开面积计量、工程量相同；养护并入喷射混凝土项，不单独列项。"
-                            "摩擦钉、U型钉、泄水孔维持单列，并在项目特征中明确计价边界。"],
+        ["五、承包范围", f"本清单含：{scope}。"
+                        "不含：土方开挖及外运、垫层、灰土换填、主体结构，上述内容另行发包。"],
+        ["六、坡度与厚度", f"坡率 {slope_desc}，岩质段实际坡面面积小于综合值，结算时按现场实际坡率分区调整。"
+                          "喷层厚度按各坑方案做法取值，检测以现场钻芯厚度为准，不足处补喷。"],
+        ["七、报价要求", "综合单价包含人工、材料、机械、管理费、利润及风险费用。"
+                        + ("坡面修整、挂网、喷射混凝土护坡按同一坡面展开面积分别列项、工程量相同，"
+                           "投标人应分别报价，不得重复计量；" if nails else "")
+                        + "凡单列的子目（成孔、钢筋、注浆、锚索、桩、腰梁等）均不含在其他子目综合单价内。"
+                          "规费、税金按现行规定另行计取。"],
+        ["八、工程量追溯", "所有工程量的计算式、输入参数及结果详见「工程量计算书」；该表结果直接驱动"
+                          "「分部分项工程量清单」的工程量列，可逐项复核。"
+                          "方案未明确、按行业惯用值计列的参数，已在摘要「仍需人工确认」中逐条列出，须按设计复核后再定标。"],
     ]
-    cfg["boq_note"] = ("编制说明：1. 本清单仅含基坑支护及配套排水、防护、监测工程，土方开挖、桩基、垫层、灰土换填不含在内；"
-                       "2. 工程量按图纸几何实算，结算按实调整；3. 坡面修整、钢板网铺设、喷射混凝土护坡三项为同一坡面，"
-                       "工程量相同，分别报价、不得重复计量；4. 摩擦钉、U型钉、泄水孔单列计价，不含在上述三项综合单价内；"
+    cfg["boq_note"] = ("编制说明：1. 本清单仅含基坑支护及配套排水、防护、监测工程，土方开挖、垫层、灰土换填不含在内；"
+                       "2. 工程量按图纸几何实算，结算按实调整；3. 同一坡面上的修坡、挂网、喷射混凝土分别列项、工程量相同，"
+                       "分别报价、不得重复计量；4. 成孔、钢筋、注浆、锚索、桩等单列子目不含在其他子目综合单价内；"
                        "5. 详见「编制说明」及「工程量计算书」工作表。")
 
     for label, q in units:
@@ -393,12 +733,23 @@ def build_config(base, units, slope, project_name, drawing_name="", plan_name=""
             pending.append(f"{tag}下口周长：未找到第二条闭合轮廓，平均周长按上口单边计，需复核")
         elif q.get("bottom_src") == "按放坡推算":
             pending.append(f"{tag}下口周长：已按 1:{q['slope']} 放坡推算 {q['bottom']} m，需复核")
-        if q.get("depth_src") in (None, "", "方案表"):
+        if q.get("depth_src") == "方案":
             pending.append(f"{tag}开挖深度：图纸未标注，取自方案；若有分楼号深度表请核对")
+        for a in (q.get("assumed") or []):
+            pending.append(f"{tag}{a}——方案未明确，须按设计复核后再定标")
+        if q.get("system") == "slope_only":
+            pending.append(f"{tag}支护形式：方案未识别到明确做法，暂按自然放坡计列，须核对")
     if not units:
         pending.append("图纸几何量不足，未计算任何工程量")
     if not slope:
         pending.append("边坡坡率：图纸未识别，暂按土质 1:0.75 计列")
+
+    # 把「本次应出的全部子目」写进配置，校验器据此逐条核，不靠写死的固定清单
+    cfg["check"] = {
+        "items": [[it[0], it[1]] for it in items],
+        "systems": [[(l or "主基坑"), q.get("system") or "slope_only"] for l, q in units],
+        "count": len(items),
+    }
     return cfg, pending
 
 
@@ -622,20 +973,50 @@ def main():
     slope, slope_src = find_slope(texts)
 
     units = []
+    sys_log = []
+    missing = []
     for i, (ptop, pbottom) in enumerate(pits, 1):
         label = pit_label(report, ptop, i) if len(pits) > 1 else ""
-        d_i, d_src_i = (find_depth_for_plan(plan_text, label)
-                        if plan_text and label else (None, None))
-        if d_i is None:
-            d_i, d_src_i = depth, depth_src
+        d_i, _ = (find_depth_for_plan(plan_text, label)
+                  if plan_text and label else (None, None))
+        if d_i is not None:
+            depth_src_tag = "方案分楼号"
+        else:
+            d_i, depth_src_tag = depth, ("方案" if depth else None)
+        # 这个坑自己的支护形式：只看跟它有关的方案段落，避免相邻坑串味。
+        # 但方案常把深度写在前、共用做法写在后，那样的段落里一个做法词都没有，
+        # 这时必须回全文判，否则明明挂网喷浆的坑会被当成自然放坡。
+        sec = section_text(plan_text, label) or plan_text
+        sysname, sys_basis = detect_system(sec)
+        if not ANY_SYS_PAT.search(sec):
+            sysname, sys_basis = detect_system(plan_text)
+        if not plan_text:
+            sysname, sys_basis = "slope_mesh", "未提供方案，按图纸挂网喷浆计列"
+        params = support_params(sec, d_i or 0, sysname, plan_text)
+        params["system"] = sysname
         q = compute_quantities(ptop["length_mm"] / 1000.0,
                                (pbottom["length_mm"] / 1000.0) if pbottom else None,
-                               d_i, slope)
-        q["depth_src"] = d_src_i
+                               d_i, slope, params)
+        if not q:
+            missing.append(label or f"基坑{i}")
+            continue
+        q["depth_src"] = depth_src_tag
+        q["system"] = sysname
+        q["system_title"] = SYSTEM_TITLE.get(sysname, sysname)
+        q["system_basis"] = sys_basis
+        q["assumed"] = params.get("assumed") or []
         units.append((label, q))
+        sys_log.append(f"{label or '主基坑'}→{SYSTEM_TITLE.get(sysname, sysname)}")
+    if missing:
+        print(f"以下基坑算不出坡面面积：{'、'.join(missing)}")
+        print("原因：图纸没有标注开挖深度，方案里也找不到这几个楼的深度。")
+        print("请在方案的「各基坑开挖深度表」里补上对应楼号，或在图纸上标注深度后重跑。")
+        print("已停止，不生成清单——缺深度的坑按 0 出量，交出去就是废表。")
+        sys.exit(5)
     log.append(f"[gate] 识别到 {len(units)} 个基坑："
                + "、".join(f"{l or '主基坑'}({q.get('area') or 0:.0f}m²,深{q.get('depth')}m)"
                            for l, q in units))
+    log.append("[gate] 支护形式：" + "；".join(sys_log))
 
     drawing_name = os.path.basename(args.dwg or args.dxf or "")
     plan_name = os.path.basename(args.docx) if args.docx else ""
@@ -657,7 +1038,7 @@ def main():
         code, output = run("build_boq.py", "--config", config_path, "--output", xlsx_path)
         log.append(f"[5/5] 生成清单  exit={code}")
         if code == 0:
-            code2, output2 = run("verify_boq.py", xlsx_path)
+            code2, output2 = run("verify_boq.py", xlsx_path, "--config", config_path)
             verify_line = [ln for ln in output2.splitlines() if "PASS" in ln or "ERROR" in ln.upper()]
             verify_line = verify_line[0] if verify_line else f"verify exit={code2}"
             log.append(f"      校验：{verify_line}")
@@ -670,6 +1051,9 @@ def main():
     lines += log
     lines += ["```", "", "## 图纸读到的量", ""]
     lines.append(f"- 识别到 **{len(units)} 个基坑**，上口图层「{top.get('layer')}」")
+    lines.append("- 支护形式：" + "；".join(
+        f"**{l or '主基坑'}** {q.get('system_title')}" for l, q in units))
+    lines.append(f"- 清单共 **{len(cfg.get('boq_items', []))} 条**（按各坑支护形式展开，形式不同条数不同）")
     total_area = 0.0
     total_nails = 0
     for label, q in units:
@@ -721,9 +1105,14 @@ def main():
         lines += [f"- [ ] {p}" for p in pending]
     else:
         lines.append("- [ ] 无待确认项，但仍需核对项目特征与计价边界")
-    lines += ["- [ ] 项目特征描述：材料规格、网孔尺寸、搭接与计价边界（见 references/feature_templates.md）",
-              "- [ ] 护坡三项（修整/挂网/喷射）工程量相同，须注明不得重复计量",
-              ""]
+    lines += ["- [ ] 项目特征描述：材料规格、网孔尺寸、搭接与计价边界（见 references/feature_templates.md）"]
+    if any(q.get("system") in ("slope_mesh", "soil_nail") for _, q in units):
+        lines += ["- [ ] 修坡/挂网/喷射三项为同一坡面，工程量相同，须注明不得重复计量"]
+    if any(q.get("system") == "soil_nail" for _, q in units):
+        lines += ["- [ ] 土钉根数与间距按方案排数布置计算，须与设计土钉布置图逐排核对"]
+    if any(q.get("system") == "anchor_pile" for _, q in units):
+        lines += ["- [ ] 桩长按开挖深度+嵌固6m估算，锚索长度与排数须按支护设计图核对"]
+    lines += [""]
 
     if xlsx_name:
         lines += ["## 产出", "", f"- 清单：`{xlsx_name}`", f"- 配置：`config.draft.json`",
