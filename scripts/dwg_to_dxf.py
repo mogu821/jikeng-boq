@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Convert DWG to DXF with ODA File Converter, clearing proxy env vars.
+"""DWG -> DXF：自动探测本机可用的转换引擎，按可靠性依次尝试。
 
-ODA File Converter silently exits (no output file, no error) when http_proxy/
-https_proxy are set. This wrapper removes all proxy variables from the child
-process environment before invoking the converter.
+探测顺序：
+  1. ODA File Converter（安装版，最可靠）
+  2. LibreDWG 的 dwg2dxf（开源，可放在技能 bin/ 目录里随身带）
+  3. AutoCAD 的 accoreconsole（只要装了 CAD 就能用）
+  4. 技能目录 bin/ 下自带的 ODAFileConverter.exe
 
-Usage:
-    python dwg_to_dxf.py <input.dwg|directory> <output_directory> [--version ACAD2018]
-                         [--exe "C:\\Program Files\\ODA\\ODAFileConverter 27.1.0\\ODAFileConverter.exe"]
+用法：
+  python dwg_to_dxf.py <input.dwg|目录> <输出目录>
+  python dwg_to_dxf.py --list-engines      # 只探测，不转换
 """
 import argparse
 import glob
@@ -16,32 +18,12 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
-
 
 PROXY_KEYS = ("http_proxy", "https_proxy", "all_proxy", "no_proxy",
               "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
-
-
-def find_converter(explicit=None):
-    if explicit:
-        p = Path(explicit)
-        if not p.exists():
-            raise FileNotFoundError(f"ODA converter not found: {p}")
-        return str(p)
-    candidates = []
-    if os.name == "nt":
-        candidates = glob.glob(r"C:\Program Files\ODA\ODAFileConverter*\ODAFileConverter.exe")
-        candidates += glob.glob(r"C:\Program Files (x86)\ODA\ODAFileConverter*\ODAFileConverter.exe")
-    found = shutil.which("ODAFileConverter") or shutil.which("dwg2dxf")
-    if found:
-        candidates.append(found)
-    if not candidates:
-        raise FileNotFoundError(
-            "ODA File Converter not found. Install it or pass --exe <path>. "
-            "Alternatively use an existing DXF directly."
-        )
-    return candidates[0]
+BIN_DIR = Path(__file__).resolve().parent.parent / "bin"
 
 
 def clean_env():
@@ -51,67 +33,155 @@ def clean_env():
     return env
 
 
-def convert(src, dst, version="ACAD2018", exe=None, filename_filter="*.dwg"):
+def _exists(paths):
+    return [p for p in paths if p and Path(p).is_file()]
+
+
+def find_engines():
+    """返回 [(kind, path), ...]，按优先级排序。"""
+    engines = []
+
+    # 1. ODA 安装版
+    oda = []
+    if os.name == "nt":
+        oda += glob.glob(r"C:\Program Files\ODA\ODAFileConverter*\ODAFileConverter.exe")
+        oda += glob.glob(r"C:\Program Files (x86)\ODA\ODAFileConverter*\ODAFileConverter.exe")
+    which_oda = shutil.which("ODAFileConverter")
+    if which_oda:
+        oda.append(which_oda)
+    for p in _exists(oda):
+        engines.append(("oda", p))
+
+    # 2. LibreDWG dwg2dxf（PATH 或技能自带 bin/）
+    dwg2dxf = []
+    w = shutil.which("dwg2dxf")
+    if w:
+        dwg2dxf.append(w)
+    dwg2dxf += glob.glob(str(BIN_DIR / "dwg2dxf.exe"))
+    dwg2dxf += glob.glob(str(BIN_DIR / "dwg2dxf"))
+    for p in _exists(dwg2dxf):
+        engines.append(("dwg2dxf", p))
+
+    # 3. AutoCAD accoreconsole
+    acc = glob.glob(r"C:\Program Files\Autodesk\AutoCAD*\accoreconsole.exe")
+    acc += glob.glob(r"C:\Program Files (x86)\Autodesk\AutoCAD*\accoreconsole.exe")
+    for p in _exists(acc):
+        engines.append(("accoreconsole", p))
+
+    # 4. 技能 bin/ 里自带的 ODA
+    for p in _exists(glob.glob(str(BIN_DIR / "ODAFileConverter.exe"))):
+        if not any(p == e[1] for e in engines):
+            engines.append(("oda", p))
+
+    return engines
+
+
+def _stage_input(src):
+    """中文路径可能让转换器出错，先落到纯 ASCII 临时路径。"""
+    if src.parent.as_posix().isascii() and src.name.isascii():
+        return src.parent, src.name, None
+    tmp = Path(tempfile.mkdtemp(prefix="dwg2dxf_"))
+    staged = tmp / "input.dwg"
+    shutil.copy2(src, staged)
+    return tmp, "input.dwg", tmp
+
+
+def _convert_oda(exe, src, dst):
+    input_dir, name, _ = _stage_input(src)
+    cmd = [exe, str(input_dir), str(dst), "ACAD2018", "DXF", "0", "1", name]
+    print("  [oda] " + " ".join(cmd))
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=clean_env())
+    print("  [oda] exit=%s" % r.returncode)
+    if r.stdout.strip():
+        print("  [oda] out: " + r.stdout.strip()[:400])
+    if r.stderr.strip():
+        print("  [oda] err: " + r.stderr.strip()[:400])
+    return sorted(dst.glob("*.dxf"))
+
+
+def _convert_dwg2dxf(exe, src, dst):
+    out = dst / (src.stem + ".dxf")
+    cmd = [exe, "-y", "-o", str(out), str(src)]
+    print("  [dwg2dxf] " + " ".join(cmd))
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=clean_env())
+    print("  [dwg2dxf] exit=%s" % r.returncode)
+    if r.stderr.strip():
+        print("  [dwg2dxf] err: " + r.stderr.strip()[:300])
+    return [out] if out.exists() else []
+
+
+def _convert_accoreconsole(exe, src, dst):
+    out = dst / (src.stem + ".dxf")
+    scr = dst / "_conv.scr"
+    with open(scr, "w", encoding="gbk", errors="ignore") as fh:
+        fh.write("_.SAVEAS\nDXF\n{}\n_.QUIT\n".format(out))
+    cmd = [exe, "/i", str(src), "/s", str(scr)]
+    print("  [accoreconsole] " + " ".join(cmd))
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=clean_env())
+    print("  [accoreconsole] exit=%s" % r.returncode)
+    if r.stdout.strip():
+        print("  [accoreconsole] out: " + r.stdout.strip()[:300])
+    return [out] if out.exists() else []
+
+
+RUNNERS = {"oda": _convert_oda, "dwg2dxf": _convert_dwg2dxf, "accoreconsole": _convert_accoreconsole}
+
+
+def convert(src, dst):
     src = Path(src).resolve()
     dst = Path(dst).resolve()
     dst.mkdir(parents=True, exist_ok=True)
-    converter = find_converter(exe)
 
-    # ODA's CLI requires an input directory + filename filter, not a single file path.
-    if src.is_file():
-        input_dir = str(src.parent)
-        name = src.name
-        staged = False
-        # Non-ASCII paths can trip up the converter; stage to a temp ASCII path if needed.
-        if not src.parent.as_posix().isascii() or not name.isascii():
-            import tempfile
-            tmp = Path(tempfile.mkdtemp(prefix="dwg2dxf_"))
-            staged_copy = tmp / "input.dwg"
-            shutil.copy2(src, staged_copy)
-            input_dir = str(tmp)
-            name = "input.dwg"
-            staged = True
-    else:
-        input_dir = str(src)
-        name = filename_filter
-        staged = False
+    engines = find_engines()
+    if not engines:
+        raise RuntimeError("NO_ENGINE")
 
-    # ODA CLI tokens: <input_dir> <output_dir> <version> <format> <audit> <recursive> <filter>
-    # Do NOT add an extra "1" before the filter: ODA then treats "1" as the filter,
-    # matches no DWG and exits silently with code 0 and no output.
-    cmd = [converter, input_dir, str(dst), version, "DXF", "0", "1", name]
-    print("Running:", " ".join(cmd))
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=clean_env())
-    print("Exit code:", result.returncode)
-    if result.stdout.strip():
-        print("stdout:", result.stdout.strip()[:800])
-    if result.stderr.strip():
-        print("stderr:", result.stderr.strip()[:800])
+    for kind, exe in engines:
+        print("尝试引擎：%s -> %s" % (kind, exe))
+        try:
+            found = RUNNERS[kind](exe, src, dst)
+        except Exception as exc:
+            print("  失败：%s" % exc)
+            continue
+        if found:
+            for f in found:
+                print("  产出：%s (%s bytes)" % (f, f"{f.stat().st_size:,}"))
+            return found
+        print("  没有产出，换下一个引擎")
 
-    outputs = sorted(dst.glob("*.dxf"))
-    if not outputs:
-        raise RuntimeError(
-            "No DXF produced. Check: (1) proxy vars cleared, (2) ODA version, "
-            "(3) input path/filter, (4) DWG not corrupt."
-        )
-    for f in outputs:
-        print(f"  {f}  ({f.stat().st_size:,} bytes)")
-    return outputs
+    raise RuntimeError("ALL_FAILED")
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("input", help="DWG file or directory containing DWGs")
-    ap.add_argument("output", help="output directory for DXF files")
-    ap.add_argument("--version", default="ACAD2018",
-                    help="ODA output version, default ACAD2018")
-    ap.add_argument("--exe", help="explicit path to ODAFileConverter.exe")
-    ap.add_argument("--filter", default="*.dwg", help="filename filter for directory input")
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("input", nargs="?")
+    ap.add_argument("output", nargs="?")
+    ap.add_argument("--list-engines", action="store_true")
     args = ap.parse_args()
+
+    if args.list_engines:
+        engines = find_engines()
+        if not engines:
+            print("NONE")
+            sys.exit(1)
+        for kind, exe in engines:
+            print("%s\t%s" % (kind, exe))
+        sys.exit(0)
+
+    if not args.input or not args.output:
+        ap.error("需要 <input.dwg> <输出目录>，或用 --list-engines 只探测")
+
     try:
-        convert(args.input, args.output, args.version, args.exe, args.filter)
-    except Exception as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        convert(args.input, args.output)
+    except RuntimeError as exc:
+        if str(exc) == "NO_ENGINE":
+            print("本机没有任何 DWG 转换引擎。按下面任一方式补上：")
+            print("  1. 装 ODA File Converter（免费，opendesign.com/guestfiles/oda_file_converter）")
+            print("  2. 把 dwg2dxf.exe 放进技能目录的 bin\\ 文件夹")
+            print("  3. 用 CAD 打开图纸，另存为 DXF 再处理")
+            sys.exit(2)
+        print("所有引擎都试过了，仍然没转出 DXF。把上面的日志贴出来。")
         sys.exit(1)
 
 

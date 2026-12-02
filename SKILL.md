@@ -27,7 +27,7 @@ python scripts\pipeline.py --auto --out out
 3. **校验用脚本不用 Excel。** `python scripts\verify_boq.py <清单.xlsx>`，0.3 秒。本机开一次 Excel 要 15–30 秒。
 4. **不要转 PDF。** 用户要了再转。
 5. **失败就停。** 贴报错原文，不要换参数反复试。
-6. **本机没有 ODA 而用户给的是 DWG：到此为止。** 一句话——「这台机器没有 DWG 转换器，请把图纸另存为 DXF 再发我」。禁止切机器、禁止找替代工具、禁止用识图读 DWG。
+6. **DWG 交给脚本自己转。** 脚本会依次探测 ODA → dwg2dxf → AutoCAD accoreconsole，有就自动转，不用你管。三个都没有时才会报「没有转换引擎」，那时才让用户另存 DXF——并且禁止切机器、禁止找替代工具、禁止用识图读 DWG。
 7. 命令一律用 PowerShell，Windows 上没有 bash。
 
 ## 产出

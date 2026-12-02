@@ -150,20 +150,11 @@ def ensure_openpyxl():
     return False
 
 
-def find_oda():
-    """找 ODA File Converter；找不到就返回 None，不做任何绕路尝试。"""
-    cand = []
-    env = os.environ.get("ODA_CONVERTER")
-    if env:
-        cand.append(env)
-    for base in (r"C:\Program Files\ODA", r"C:\Program Files (x86)\ODA"):
-        if os.path.isdir(base):
-            for root, _dirs, files in os.walk(base):
-                if "ODAFileConverter.exe" in files:
-                    cand.append(os.path.join(root, "ODAFileConverter.exe"))
-    for c in cand:
-        if os.path.exists(c):
-            return c
+def find_engine():
+    """问 dwg_to_dxf 有没有可用转换引擎；一个都没有就返回 None。"""
+    code, out = run("dwg_to_dxf.py", "--list-engines")
+    if code == 0 and out.strip() and "NONE" not in out:
+        return out.strip().splitlines()[0].split("\t")[0]
     return None
 
 
@@ -228,13 +219,13 @@ def main():
             break
 
     if args.dwg and not args.dxf:
-        oda = find_oda()
-        if not oda:
-            print("没有找到 ODA File Converter，DWG 无法转换。")
+        engine = find_engine()
+        if not engine:
+            print("本机没有任何 DWG 转换引擎（ODA / dwg2dxf / AutoCAD 都没找到）。")
             print("请让用户把图纸在 CAD 里另存为 DXF 再重新运行。")
             print("不要切换到别的机器，不要寻找替代工具，不要用识图去读 DWG。")
             sys.exit(2)
-        print(f"[auto] ODA={oda}")
+        print(f"[auto] 转换引擎={engine}")
 
     out = os.path.abspath(args.out)
     os.makedirs(out, exist_ok=True)
