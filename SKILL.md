@@ -1,0 +1,108 @@
+---
+name: foundation-pit-bid-boq
+description: 根据基坑支护方案图（DWG/DXF）与土方开挖专项施工方案（DOCX）编制基坑支护工程招标清单。当用户提供基坑支护图纸和施工方案并要求出招标清单、工程量清单、挂网喷浆清单、边坡支护报价清单，或要求核对图纸与方案的工程量差异时使用。产出含分部分项工程量清单、措施项目清单、工程量计算书、编制说明的 XLSX，工程量由图纸几何实算并可逐项追溯。
+agent_created: true
+---
+
+# Foundation Pit Bid BOQ（基坑支护招标清单编制）
+
+## Overview
+
+把基坑支护方案图（DWG/DXF）和专项施工方案（DOCX）转成一份可直接招标的工程量清单：分部分项、措施项目、工程量计算书、编制说明四个工作表。核心原则是**按图纸几何实算，不照抄施工方案材料表的数量**，并且所有工程量由计算书公式驱动清单，可逐项追溯。
+
+## When to use
+
+- 用户提供基坑支护 DWG/DXF 图纸 + 土方开挖或支护专项施工方案 DOCX，要求出招标清单/工程量清单。
+- 用户要求核对图纸与施工方案的工程量差异。
+- 用户要求把护坡综合项拆成坡面修整、钢板网铺设、喷射混凝土等分项并写全项目特征。
+
+## Workflow
+
+### Step 1 — 识别源文件
+
+确认图纸真实格式（DWG 文件头 `AC1032` = AutoCAD 2018，`AC1027` = 2013）。不要相信扩展名，DWG 改名成 PDF 的情况很常见。
+
+### Step 2 — DWG 转 DXF
+
+运行 `scripts/dwg_to_dxf.py`。**关键坑**：ODA File Converter 在设有 `http_proxy`/`https_proxy` 的环境下会静默退出、不报错也不产文件。脚本已清除代理环境变量，不要直接用 shell 调用 ODA。
+
+```bash
+python scripts/dwg_to_dxf.py <input.dwg或目录> <输出目录>
+```
+
+无 ODA 时改用 `ezdxf` 直接读 DXF，或提示用户安装 ODA File Converter。
+
+### Step 3 — 解析图纸
+
+运行 `scripts/analyze_dxf.py` 提取全部文字标注、图层实体统计、线段/多段线长度与尺寸标注。按图面 y/x 坐标排序输出，便于对照剖面图和大样图读参数。
+
+```bash
+python scripts/analyze_dxf.py <input.dxf>                    # 人类可读输出
+python scripts/analyze_dxf.py <input.dxf> --json report.json  # 结构化输出（需指定文件名）
+```
+
+需要看图时用 `scripts/render_dxf.py` 把 DXF 分区域渲染成 PNG，再用图像识别读尺寸。
+
+### Step 4 — 读取施工方案
+
+用 `scripts/extract_docx.py` 导出纯文本，重点读：工程概况（开挖尺寸/深度）、施工工艺章节（挂网喷浆的坡面修整/网片铺设/泄水孔/喷射混凝土/养护）、材料计划表、监测章节。
+
+```bash
+python scripts/extract_docx.py <plan.docx> --output plan.txt
+```
+
+### Step 5 — 交叉核对（必做）
+
+逐项对比图纸标注与方案材料表。**施工方案材料表中的面积经常是直接抄开挖面积，不是坡面面积，不能作为清单工程量**。差异必须写进编制说明。检查清单见 `references/qa_checklist.md`。
+
+### Step 6 — 计算工程量
+
+按图纸坐标实尺量取周长，按 `坡面面积 = (上口周长 + 下口周长) / 2 × 开挖深度 × √(1+坡率²)` 计算。坡率 1:0.75 时斜长系数为 1.25。所有中间量写进「工程量计算书」，用公式串联，不要让清单硬编码数字。
+
+### Step 7 — 编制清单
+
+以 `assets/config.example.json` 为模板写配置文件，运行 `scripts/build_boq.py` 生成 XLSX。
+
+```bash
+python scripts/build_boq.py --config config.json --output 招标清单.xlsx
+```
+
+配置中清单项的 `qty` 字段写 `'工程量计算书'!F<行号>` 形式的公式，计算书的 `result` 字段写 Excel 公式。生成后用工作簿重算脚本刷新公式缓存并扫描错误。
+
+### Step 8 — 项目特征描述
+
+按 `references/feature_templates.md` 写全特征，每条包含：部位、材料规格（网孔尺寸写 60mm×100mm 而非 6×10）、工艺参数、计量口径、计价边界。**计价边界必须写明哪些内容单列另计**，否则投标人会重复报价或漏报。护坡综合项如需拆分，拆为坡面修整 / 钢板网铺设 / 喷射混凝土（含养护）三项，三项工程量相同并明确注明"同一坡面，不得重复计量"；养护不单独列项（无法独立验收计量，易产生不平衡报价）。
+
+### Step 9 — 校验
+
+先运行 `scripts/verify_boq.py <清单.xlsx>` 做自动检查（公式引用列、工程量联动、合价行号、合计区间、合并单元格错位），再按 `references/qa_checklist.md` 逐条人工过一遍。
+
+```bash
+python scripts/verify_boq.py 招标清单.xlsx
+```
+
+生成 XLSX 后必须重算公式缓存（WorkBuddy 环境用 sheet 重算工具，命令行环境用 LibreOffice headless 转换一次），否则 `data_only=True` 读到的工程量是 None。
+
+## Resources
+
+### scripts/
+- `dwg_to_dxf.py` — 清除代理后调用 ODA 转换 DWG→DXF
+- `analyze_dxf.py` — 解析 DXF 文字标注、图层、几何量
+- `extract_docx.py` — 提取 DOCX 全文为纯文本（零第三方依赖）
+- `build_boq.py` — 配置驱动的招标清单 XLSX 生成器
+- `render_dxf.py` — DXF 分区域渲染成 PNG（需 matplotlib）
+- `verify_boq.py` — 清单公式与结构自动校验
+
+### references/
+- `workflow.md` — 详细工作流、参数取值与计算公式
+- `qa_checklist.md` — 质量检查清单（含本次实战踩坑记录）
+- `feature_templates.md` — 项目特征描述模板与计价边界写法
+
+### assets/
+- `config.example.json` — 清单配置模板
+
+## Notes
+
+- 清单单位、编码遵循 GB50854-2013；补充项用「补001」递增编码。
+- 输出文件保留投标人填报综合单价/合价的空列，不预填价格。
+- 不把图纸和施工方案原文放进技能包（项目资料，开源时只发布方法论与脚本）。

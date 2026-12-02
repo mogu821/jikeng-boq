@@ -1,0 +1,124 @@
+# foundation-pit-bid-boq
+
+> 从基坑支护方案图（DWG/DXF）和专项施工方案（DOCX）自动生成招标工程量清单的 WorkBuddy 技能。
+>
+> 中文文档 · 面向工程造价 / 商务管理场景
+
+把"照图算量"这件事从手工活变成可复用流程：解析图纸标注与几何 → 读取施工方案工艺参数 → 交叉核对差异 → 按图纸实尺计算工程量 → 生成带公式联动的四表招标清单。
+
+## 为什么做这个
+
+工程实践中，施工方案的材料计划表经常把"开挖面积"当成"挂网面积"，直接照抄会导致清单工程量严重偏离图纸。本技能坚持**按图纸模型坐标 1:1 实尺量取**，并把所有中间计算过程写进工程量计算书，让每一条工程量都能追溯到图和公式。
+
+## 功能
+
+- DWG → DXF 转换（自动规避 ODA 被代理环境变量噎住的静默失败）
+- DXF 文字标注、图层、多段线长度、尺寸标注解析
+- DOCX 施工方案全文提取（零第三方依赖）
+- 四表清单生成：分部分项 / 措施项目 / 工程量计算书 / 编制说明
+- 工程量由计算书公式驱动，可逐项复核
+- 项目特征描述模板与计价边界写法，防止重复报价和不平衡报价
+
+## 安装
+
+### WorkBuddy 技能目录
+
+```bash
+git clone <仓库地址> ~/.workbuddy/skills/foundation-pit-bid-boq
+```
+
+或直接下载 Release 中的 `foundation-pit-bid-boq.zip`，解压到：
+
+- Windows: `%USERPROFILE%\.workbuddy\skills\foundation-pit-bid-boq`
+- macOS/Linux: `~/.workbuddy/skills/foundation-pit-bid-boq`
+
+重启 WorkBuddy 后，技能即可被自动识别。触发词示例：
+
+> 根据图纸和施工方案，给我出一个基坑支护招标清单
+
+### Python 依赖
+
+脚本本身只需标准库即可运行 DXF 文字提取和 DOCX 解析，另需：
+
+```bash
+pip install ezdxf openpyxl
+```
+
+DWG 转 DXF 需要 [ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter)（免费，需注册下载）。
+
+## 快速开始
+
+```bash
+# 1. DWG 转 DXF（已有 DXF 可跳过）
+python scripts/dwg_to_dxf.py drawing.dwg ./dxf
+
+# 2. 解析图纸，查看标注和几何
+python scripts/analyze_dxf.py ./dxf/drawing.dxf --json report.json
+
+# 3. 提取施工方案
+python scripts/extract_docx.py plan.docx --output plan.txt
+
+# 4. 按 assets/config.example.json 写配置，生成清单
+python scripts/build_boq.py --config config.json --output 基坑支护招标清单.xlsx
+
+# 5. 自动校验公式与结构（可选但推荐）
+python scripts/verify_boq.py 基坑支护招标清单.xlsx
+
+# 6. 需要看图读尺寸时渲染 DXF（可选）
+python scripts/render_dxf.py ./dxf/drawing.dxf --output-dir ./png \
+    --region section:365000,520000,238000,263000
+```
+
+生成的 XLSX 需用表格软件打开一次以刷新公式缓存（或用 WorkBuddy 的 sheet 重算工具），
+否则用 `openpyxl(data_only=True)` 读到的工程量是 None。
+
+## 目录结构
+
+```
+foundation-pit-bid-boq/
+├── SKILL.md                       # 技能元数据与工作流
+├── scripts/
+│   ├── dwg_to_dxf.py              # ODA 转换（清代理）
+│   ├── analyze_dxf.py             # DXF 解析
+│   ├── extract_docx.py            # DOCX 全文提取（零依赖）
+│   ├── build_boq.py               # 配置驱动清单生成器
+│   ├── render_dxf.py              # DXF 分区域渲染 PNG
+│   └── verify_boq.py              # 清单公式与结构自动校验
+├── references/
+│   ├── workflow.md                # 详细工作流与计算公式
+│   ├── qa_checklist.md            # 质量检查清单（含实战踩坑）
+│   └── feature_templates.md       # 项目特征描述模板
+└── assets/
+    └── config.example.json        # 清单配置模板
+```
+
+## 输出示例
+
+清单包含四个工作表：
+
+| 工作表 | 内容 |
+|---|---|
+| 分部分项工程量清单 | 项目编码、名称、特征、单位、工程量、报价列 |
+| 措施项目清单 | 安全文明、冬雨季、夜间、机械进出场等 |
+| 工程量计算书 | 输入参数、计算式、结果，驱动清单工程量 |
+| 编制说明 | 依据、计量口径、差异说明、承包范围、报价要求 |
+
+## 设计约定
+
+- **图纸优先**：方案材料表与图纸不符时，以图纸为准并在编制说明中列明差异。
+- **公式联动**：清单工程量引用计算书单元格，不硬编码。
+- **特征写全**：材料规格写到毫毫米级（如网孔 60mm×100mm、丝径 1.2mm），不写易误读的简写。
+- **边界写死**：护坡项与单列钉孔项双向写明计价边界，堵住重复报价。
+- **不预填价格**：综合单价列留给投标人填报。
+
+## 适用场景
+
+基坑挂网喷浆护坡、土质/岩质放坡支护、配套排水沟与集水坑、临边防护与上下通道、基坑监测的招标清单编制。其他类型的支护（桩基、地下连续墙、内支撑）需要扩展配置和特征模板。
+
+## 许可证
+
+MIT License，详见 [LICENSE](LICENSE)。
+
+## 免责声明
+
+本技能输出的工程量基于图纸坐标的程序化量取和公开的计算规则，仅供招标编制参考。实际招标前应经造价人员复核，并结合现场条件、地质勘察报告和当地计价规定调整。作者不承担因直接使用清单产生的经济和法律责任。

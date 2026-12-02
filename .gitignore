@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Generated outputs
+*.xlsx
+*.xls
+*.dwg
+*.dxf
+*.docx
+*.pdf
+*.png
+
+# WorkBuddy / IDE
+.workbuddy/
+.vscode/
+.idea/
+*.code-workspace
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+*.bak
