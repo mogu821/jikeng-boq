@@ -2,7 +2,7 @@
 
 > **基坑支护图 + 方案 = 一键出基坑支护清单**
 >
-> 仓库名 `foundation-pit-bid-boq` · 面向工程造价 / 商务管理
+> 仓库名 `jikeng-boq`（基坑清单）· 面向工程造价 / 商务管理
 
 把"照图算量"这件事从手工活变成可复用流程：解析图纸标注与几何 → 读取施工方案工艺参数 → 交叉核对差异 → 按图纸实尺计算工程量 → 生成带公式联动的四表招标清单。
 
@@ -29,7 +29,7 @@
 ### WorkBuddy 技能目录
 
 ```powershell
-git clone https://gitee.com/mogu821/foundation-pit-bid-boq.git ~/.workbuddy/skills/foundation-pit-bid-boq
+git clone https://gitee.com/mogu821/jikeng-boq.git ~/.workbuddy/skills/foundation-pit-bid-boq
 ```
 
 或直接下载 Release 中的 `foundation-pit-bid-boq.zip`，解压到：
