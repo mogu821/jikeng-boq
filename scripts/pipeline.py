@@ -126,6 +126,30 @@ def build_config(base, top_len_m, bottom_len_m, depth, slope, project_name):
     return cfg, pending
 
 
+def ensure_openpyxl():
+    """缺 openpyxl 就自动装一次（国内镜像），装不上给出手动命令。"""
+    try:
+        import openpyxl  # noqa: F401
+        return True
+    except ImportError:
+        pass
+    print("[deps] 缺 openpyxl，自动安装中…")
+    for mirror in ("https://pypi.tuna.tsinghua.edu.cn/simple", None):
+        cmd = [sys.executable, "-m", "pip", "install", "openpyxl", "-q"]
+        if mirror:
+            cmd += ["-i", mirror]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        except Exception:
+            continue
+        if r.returncode == 0:
+            print("[deps] openpyxl 已装好")
+            return True
+    print("[deps] 自动安装失败，手动执行下面这条再重跑：")
+    print("       pip install openpyxl -i https://pypi.tuna.tsinghua.edu.cn/simple")
+    return False
+
+
 def find_oda():
     """找 ODA File Converter；找不到就返回 None，不做任何绕路尝试。"""
     cand = []
@@ -260,6 +284,8 @@ def main():
     xlsx_name = None
     verify_line = None
     if not args.no_boq:
+        if not ensure_openpyxl():
+            sys.exit(3)
         xlsx_name = re.sub(r'[\\/:*?"<>|]', "_", args.project) + "_基坑支护招标清单.xlsx"
         xlsx_path = os.path.join(out, xlsx_name)
         code, output = run("build_boq.py", "--config", config_path, "--output", xlsx_path)
