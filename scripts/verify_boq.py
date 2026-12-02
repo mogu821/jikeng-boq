@@ -57,9 +57,16 @@ def check(wb):
 
         for r in data_rows:
             qty = ws.cell(r, 6).value
-            if isinstance(qty, str) and qty.startswith("="):
-                if "工程量计算书" in qty and not re.search(r"!F\d+", qty):
-                    issues.append(f"[{sheet_name}] F{r} 引用计算书但非结果列F: {qty}")
+            # 工程量必须是算好的正数：留空或只剩公式的表，打开就是一片空白，不能交
+            if qty in (None, ""):
+                issues.append(f"[{sheet_name}] F{r} 工程量空白——没有实算值，不能出表")
+            elif isinstance(qty, str) and qty.startswith("="):
+                issues.append(f"[{sheet_name}] F{r} 工程量仍是公式 {qty}——openpyxl 不存计算结果，须写数值")
+            elif isinstance(qty, (int, float)):
+                if qty <= 0:
+                    issues.append(f"[{sheet_name}] F{r} 工程量 {qty} 不大于 0")
+            else:
+                issues.append(f"[{sheet_name}] F{r} 工程量不是数字: {qty!r}")
             total_formula = ws.cell(r, 8).value
             if isinstance(total_formula, str) and f"F{r}" not in total_formula:
                 issues.append(f"[{sheet_name}] H{r} 合价公式行号错误: {total_formula}")
@@ -77,22 +84,30 @@ def check(wb):
                     issues.append(
                         f"[{sheet_name}] 合计区间 H{lo}:H{hi} 应覆盖 H{data_rows[0]}:H{data_rows[-1]}")
 
-    # 3. calc sheet
-    # A formula like "=C4" in cell F4 is a legitimate same-row passthrough of an
-    # input parameter. The defect to catch is a CROSS-ROW reference to input
-    # columns C/D (e.g. F10 = "=C9"), which silently produces wrong quantities.
+    # 3. calc sheet：结果列必须已经是算好的数值
     if "工程量计算书" in wb.sheetnames:
         ws = wb["工程量计算书"]
         for r in range(4, ws.max_row + 1):
-            formula = ws.cell(r, 6).value
-            if not (isinstance(formula, str) and formula.startswith("=")):
+            name = str(ws.cell(r, 2).value or "")
+            if not name.strip():
                 continue
-            bad = [(col, int(row)) for col, row
-                   in re.findall(r"(?<![A-Z0-9])([CD])(\d+)", formula)
-                   if int(row) != r]
-            if bad:
-                issues.append(
-                    f"[工程量计算书] F{r} 跨行引用输入列 {bad}: {formula} —— 应引用结果列F")
+            v = ws.cell(r, 6).value
+            if isinstance(v, str) and v.startswith("="):
+                issues.append(f"[工程量计算书] F{r}「{name}」结果仍是公式 {v}——须写数值")
+            elif v in (None, ""):
+                issues.append(f"[工程量计算书] F{r}「{name}」结果空白，计算链断了")
+            elif not isinstance(v, (int, float)):
+                issues.append(f"[工程量计算书] F{r}「{name}」结果不是数字: {v!r}")
+            elif v <= 0 and "坡率" not in name:
+                issues.append(f"[工程量计算书] F{r}「{name}」= {v}，工程量应为正数")
+
+    # 模板占位词不能进成品
+    for sheet_name in wb.sheetnames:
+        ws = wb[sheet_name]
+        for row in ws.iter_rows():
+            for c in row:
+                if isinstance(c.value, str) and "示例" in c.value:
+                    issues.append(f"[{sheet_name}] {c.coordinate} 残留模板占位「示例」: {c.value[:40]}")
 
     # 6. merged cells with stray values (check APPLY to BOQ sheets only)
     for sheet_name in ("分部分项工程量清单", "措施项目清单"):
