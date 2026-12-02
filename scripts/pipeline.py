@@ -126,6 +126,39 @@ def build_config(base, top_len_m, bottom_len_m, depth, slope, project_name):
     return cfg, pending
 
 
+def find_oda():
+    """找 ODA File Converter；找不到就返回 None，不做任何绕路尝试。"""
+    cand = []
+    env = os.environ.get("ODA_CONVERTER")
+    if env:
+        cand.append(env)
+    for base in (r"C:\Program Files\ODA", r"C:\Program Files (x86)\ODA"):
+        if os.path.isdir(base):
+            for root, _dirs, files in os.walk(base):
+                if "ODAFileConverter.exe" in files:
+                    cand.append(os.path.join(root, "ODAFileConverter.exe"))
+    for c in cand:
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def auto_pick(indir):
+    """在目录里自动挑最新的图纸和方案。"""
+    d = os.path.abspath(indir)
+
+    def newest(exts):
+        items = []
+        for name in os.listdir(d):
+            path = os.path.join(d, name)
+            if os.path.isfile(path) and os.path.splitext(name)[1].lower() in exts:
+                items.append(path)
+        return max(items, key=os.path.getmtime) if items else None
+
+    dxf, dwg, docx = newest({".dxf"}), newest({".dwg"}), newest({".docx"})
+    return dxf, dwg, docx
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -135,24 +168,47 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--project", default="基坑支护工程")
     ap.add_argument("--no-boq", action="store_true", help="只解析图纸和方案，不出来")
+    ap.add_argument("--auto", action="store_true", help="自动在当前目录挑图纸和方案，不用手填路径")
+    ap.add_argument("--in", dest="indir", default=".", help="--auto 的搜索目录，默认当前目录")
     args = ap.parse_args()
 
+    if args.auto:
+        a_dxf, a_dwg, a_docx = auto_pick(args.indir)
+        if not args.dxf and not args.dwg:
+            args.dxf, args.dwg = a_dxf, a_dwg
+        if not args.docx:
+            args.docx = a_docx
+        print(f"[auto] 图纸={args.dxf or args.dwg or '未找到'}")
+        print(f"[auto] 方案={args.docx or '未找到'}")
+
     if not args.dxf and not args.dwg:
-        ap.error("至少给 --dxf 或 --dwg 一个")
+        ap.error("没找到图纸。用 --dxf/--dwg 指定，或把图纸放进当前目录后用 --auto")
+
+    if args.dwg and not args.dxf:
+        oda = find_oda()
+        if not oda:
+            print("没有找到 ODA File Converter，DWG 无法转换。")
+            print("请让用户把图纸在 CAD 里另存为 DXF 再重新运行。")
+            print("不要切换到别的机器，不要寻找替代工具，不要用识图去读 DWG。")
+            sys.exit(2)
+        print(f"[auto] ODA={oda}")
 
     out = os.path.abspath(args.out)
     os.makedirs(out, exist_ok=True)
+    raw = os.path.join(out, "_raw")
+    os.makedirs(raw, exist_ok=True)
     log = []
 
     dxf = args.dxf
     if not dxf:
-        code, output = run("dwg_to_dxf.py", args.dwg, os.path.join(out, "dxf"))
+        dxf_dir = os.path.join(raw, "dxf")
+        code, output = run("dwg_to_dxf.py", args.dwg, dxf_dir)
         log.append(f"[1/5] DWG→DXF  exit={code}")
         if code != 0:
             print(output)
             sys.exit("DWG 转换失败，先看上面的报错；没有 ODA 的话让用户用 CAD 另存 DXF")
         found = []
-        for name in os.listdir(os.path.join(out, "dxf")):
+        for name in os.listdir(dxf_dir):
             if name.lower().endswith(".dxf"):
                 found.append(os.path.join(out, "dxf", name))
         if not found:
@@ -162,7 +218,7 @@ def main():
     else:
         log.append("[1/5] 直接使用给定 DXF，跳过转换")
 
-    report_path = os.path.join(out, "report.json")
+    report_path = os.path.join(raw, "report.json")
     code, output = run("analyze_dxf.py", dxf, "--json", report_path)
     log.append(f"[2/5] 解析图纸  exit={code}")
     if code != 0:
@@ -175,7 +231,7 @@ def main():
 
     plan_text = ""
     if args.docx:
-        plan_path = os.path.join(out, "plan.txt")
+        plan_path = os.path.join(raw, "plan.txt")
         code, output = run("extract_docx.py", args.docx, "--output", plan_path)
         log.append(f"[3/5] 提取方案  exit={code}")
         if code == 0 and os.path.exists(plan_path):
@@ -267,7 +323,7 @@ def main():
 
     if xlsx_name:
         lines += ["## 产出", "", f"- 清单：`{xlsx_name}`", f"- 配置：`config.draft.json`",
-                  f"- 图纸解析：`report.json`", f"- 校验：{verify_line}", ""]
+                  f"- 图纸解析：`_raw/report.json`（排查时才看）", f"- 校验：{verify_line}", ""]
 
     summary_path = os.path.join(out, "summary.md")
     with open(summary_path, "w", encoding="utf-8") as fh:

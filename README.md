@@ -27,7 +27,7 @@
 
 ### WorkBuddy 技能目录
 
-```bash
+```powershell
 git clone https://gitee.com/mogu821/foundation-pit-bid-boq.git ~/.workbuddy/skills/foundation-pit-bid-boq
 ```
 
@@ -40,11 +40,33 @@ git clone https://gitee.com/mogu821/foundation-pit-bid-boq.git ~/.workbuddy/skil
 
 > 根据图纸和施工方案，给我出一个基坑支护招标清单
 
+## 装上就能跑
+
+**方式一，双击**：把图纸和施工方案放进技能目录，双击 `run.cmd`。结果在 `out\`，先看 `out\summary.md`。
+
+**方式二，一条命令**：
+
+```powershell
+python scripts\pipeline.py --auto --out out
+```
+
+`--auto` 自己挑当前目录里的图纸和方案，不用填任何路径。指定文件才需要 `--dxf 图纸.dxf --docx 方案.docx --out out --project "项目名"`。
+
+实测：一张基坑平面图 + 一份专项方案，**1.7 秒**出四表清单并通过校验。
+
+输出目录只有三个文件值得看：
+
+- `out\summary.md` — 读到了什么量、自动填了什么、还缺什么
+- `out\<项目名>_基坑支护招标清单.xlsx` — 四表清单
+- `out\config.draft.json` — 改完重跑 `build_boq.py` 即可定稿
+
+中间产物全部收在 `out\_raw\`，正常不需要打开。
+
 ### 依赖
 
 先跑一次自检，它会告诉你当前机器缺什么、该敲哪条命令：
 
-```bash
+```powershell
 python scripts/check_env.py
 ```
 
@@ -53,7 +75,7 @@ python scripts/check_env.py
 - **可选**：`matplotlib`（把图纸渲染成 PNG 看图用）
 - **可选**：`python-docx`（不装也能用 `extract_docx.py` 零依赖提取）
 
-```bash
+```powershell
 pip install openpyxl -i https://pypi.tuna.tsinghua.edu.cn/simple
 ```
 
@@ -61,7 +83,7 @@ DWG 转 DXF 需要 [ODA File Converter](https://www.opendesign.com/guestfiles/od
 
 ## 快速开始
 
-```bash
+```powershell
 # 0. 环境自检（缺什么、装什么，一条命令看清）
 python scripts/check_env.py
 
