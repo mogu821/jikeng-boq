@@ -764,6 +764,16 @@ def build_config(base, units, slope, project_name, drawing_name="", plan_name=""
             pending.append(f"{tag}下口周长：已按 1:{q['slope']} 放坡推算 {q['bottom']} m，需复核")
         if q.get("depth_src") == "方案":
             pending.append(f"{tag}开挖深度：图纸未标注，取自方案；若有分楼号深度表请核对")
+        multi_d = q.get("depth_multi") or []
+        if multi_d:
+            vals = [float(x.split()[-1].rstrip("m")) for x in multi_d]
+            span = max(vals) - min(vals)
+            pending.append(
+                f"{tag}开挖深度：方案对同一部位给了 {'、'.join(multi_d)} 多个深度，"
+                f"本清单按最深的 {max(vals):g}m 计。图纸上这是一条闭合轮廓，坡面与围护是一圈量，"
+                f"没法按楼拆开——若 1 号、2 号实际是两个独立基坑，须在图纸上分成两条轮廓后重跑，"
+                f"否则清单条数与工程量都会合在一起" +
+                ("（差值已超 0.3m，务必核实）" if span > 0.3 else ""))
         for a in (q.get("assumed") or []):
             pending.append(f"{tag}{a}——方案未明确，须按设计复核后再定标")
         if q.get("system") == "slope_only":
@@ -782,39 +792,80 @@ def build_config(base, units, slope, project_name, drawing_name="", plan_name=""
     return cfg, pending
 
 
+def split_building_nos(label):
+    """把「1、2号职工宿舍楼」拆成 ["1号", "2号"]。
+
+    图上常把两栋楼标成一个名字，方案却按楼分别给深度（1号4.82、2号4.89）。
+    只认第一个「N号」会漏掉另一个，量就按错的那个深度算了。
+    """
+    m = re.search(r"(\d+(?:\s*[、,，和及]\s*\d+)*)\s*号", label)
+    if not m:
+        return []
+    out = []
+    for n in re.split(r"[、,，和及]", m.group(1)):
+        n = n.strip()
+        if n and f"{n}号" not in out:
+            out.append(f"{n}号")
+    return out
+
+
+def _depth_from_line(line):
+    """从一行方案文字里取深度，优先「深度」后面的数。"""
+    m = re.search(r"深度[^0-9]{0,8}([0-9]+(?:\.[0-9]+)?)", line)
+    if m:
+        v = float(m.group(1))
+        if 1.0 <= v <= 20.0:
+            return v
+    for num in re.findall(r"([0-9]+\.[0-9]+)", line):
+        v = float(num)
+        if 1.0 <= v <= 20.0:
+            return v
+    for num in re.findall(r"(?<![0-9.])([0-9]+)(?![0-9.])", line):
+        v = float(num)
+        if 1.5 <= v <= 20.0:
+            return v
+    return None
+
+
 def find_depth_for_plan(plan_text, label):
     """按楼号在施工方案里找这个基坑自己的开挖深度。
 
-    同一个项目里几个基坑深度常常不同（1 号 4.82、2 号 4.89、探亲楼 4.43），
-    全局取一个值会让部分基坑的面积算错。
+    返回 (深度, 出处, 多深度明细)。明细非空表示这个部位对应楼号在方案里有
+    不止一个深度——此时取最深的那个（偏安全），但不许静默吞掉，要进待确认。
     """
     if not plan_text or not label:
-        return None, None
-    keys = [label]
-    m = re.search(r"\d+\s*号", label)
-    if m:
-        keys.append(m.group(0).replace(" ", ""))
+        return None, None, []
+
+    nos = split_building_nos(label)
+    found = {}
+    if len(nos) > 1:
+        for line in plan_text.splitlines():
+            flat = line.replace(" ", "")
+            for no in nos:
+                if no in found or no not in flat:
+                    continue
+                d = _depth_from_line(line)
+                if d:
+                    found[no] = (d, line.strip()[:60])
+        if found:
+            vals = {k: v[0] for k, v in found.items()}
+            if len(set(vals.values())) > 1:
+                deep = max(vals, key=vals.get)
+                detail = [f"{k} {v:g}m" for k, v in vals.items()]
+                return vals[deep], found[deep][1], detail
+            k = next(iter(vals))
+            return vals[k], found[k][1], []
+
+    # 单一楼号或拆不出来时，按整体名字匹配
+    keys = [label] + nos
     for line in plan_text.splitlines():
         flat = line.replace(" ", "")
         if not any(k.replace(" ", "") in flat for k in keys):
             continue
-        # 优先取「深度」后面紧跟的数，避免把「1、2号」里的楼号当成深度
-        m = re.search(r"深度[^0-9]{0,8}([0-9]+(?:\.[0-9]+)?)", line)
-        if m:
-            v = float(m.group(1))
-            if 1.0 <= v <= 20.0:
-                return v, line.strip()[:60]
-        # 其次取带小数的数（深度几乎都带小数，楼号很少带）
-        for num in re.findall(r"([0-9]+\.[0-9]+)", line):
-            v = float(num)
-            if 1.0 <= v <= 20.0:
-                return v, line.strip()[:60]
-        # 最后才接受整数，且排除楼号常见的小值
-        for num in re.findall(r"(?<![0-9.])([0-9]+)(?![0-9.])", line):
-            v = float(num)
-            if 1.5 <= v <= 20.0:
-                return v, line.strip()[:60]
-    return None, None
+        d = _depth_from_line(line)
+        if d:
+            return d, line.strip()[:60], []
+    return None, None, []
 
 
 def ensure_openpyxl():
@@ -1012,12 +1063,13 @@ def main():
     missing = []
     for i, (ptop, pbottom) in enumerate(pits, 1):
         label = pit_label(report, ptop, i) if len(pits) > 1 else ""
-        d_i, _ = (find_depth_for_plan(plan_text, label)
-                  if plan_text and label else (None, None))
+        d_i, d_src, d_multi = (find_depth_for_plan(plan_text, label)
+                               if plan_text and label else (None, None, []))
         if d_i is not None:
             depth_src_tag = "方案分楼号"
         else:
             d_i, depth_src_tag = depth, ("方案" if depth else None)
+            d_multi = []
         # 这个坑自己的支护形式：只看跟它有关的方案段落，避免相邻坑串味。
         # 但方案常把深度写在前、共用做法写在后，那样的段落里一个做法词都没有，
         # 这时必须回全文判，否则明明挂网喷浆的坑会被当成自然放坡。
@@ -1038,6 +1090,7 @@ def main():
             missing.append(label or f"基坑{i}")
             continue
         q["depth_src"] = depth_src_tag
+        q["depth_multi"] = d_multi
         q["system"] = sysname
         q["system_title"] = SYSTEM_TITLE.get(sysname, sysname)
         q["system_basis"] = sys_basis
