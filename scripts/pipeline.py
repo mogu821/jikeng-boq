@@ -31,7 +31,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
 DEPTH_PAT = re.compile(r"深\s*度?\s*[:：=]?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:m|米)?")
-SLOPE_PAT = re.compile(r"1\s*[:：]\s*(0\.\d+|\.\d+|\d+\.\d+)")
+SLOPE_PAT = re.compile(r"1\s*[:：]\s*(0\.\d+|\.\d+|\d+(?:\.\d+)?)(?![0-9])")
 NUM_PAT = re.compile(r"([0-9]+(?:\.[0-9]+)?)")
 
 
@@ -366,20 +366,28 @@ def compute_quantities(top_m, bottom_m, depth, slope, params=None):
         return {}
     p = params or {}
     q = {"top": round(top_m, 2)}
-    if bottom_m:
+    if slope == 0:
+        # 垂直支护：桩、板桩沿上口线直立下去。图纸上的下口是土方开挖底口，
+        # 不是支护面周长，拿它算会把桩间面积算小。
+        q["bottom"] = q["top"]
+        q["bottom_src"] = "垂直支护（同口）"
+    elif bottom_m:
         q["bottom"] = round(bottom_m, 2)
         q["bottom_src"] = "图纸识别"
-    elif slope:
+    elif slope is not None:
         est = top_m - 4.0 * depth * slope
         q["bottom"] = round(est, 2) if est > 0 else None
-        q["bottom_src"] = "按放坡推算"
+        q["bottom_src"] = "垂直支护" if slope == 0 else "按放坡推算"
     else:
         q["bottom"] = None
         q["bottom_src"] = "无法确定"
     q["avg"] = (q["top"] + q["bottom"]) / 2.0 if q["bottom"] else q["top"]
     q["depth"] = depth
-    q["slope"] = slope or 0.75
-    q["slant"] = depth * math.sqrt(1 + q["slope"] ** 2)
+    # 坡率 0 是"垂直支护"，不是"没识别"：桩锚与钢板桩的桩间面直立，
+    # 斜长等于开挖深度。要是把 0 当缺省值补成 0.75，坡面面积会凭空虚增四分之一。
+    q["slope"] = slope if slope is not None else 0.75
+    q["vertical"] = (q["slope"] == 0)
+    q["slant"] = depth if q["vertical"] else depth * math.sqrt(1 + q["slope"] ** 2)
     q["area"] = q["avg"] * q["slant"]
 
     thk = p.get("thk") or 60
@@ -427,8 +435,13 @@ def compute_quantities(top_m, bottom_m, depth, slope, params=None):
     q["pile_cnt"] = max(4, int(round(q["top"] / psp)))
     q["pile_len"] = round(q["pile_cnt"] * (depth + 6), 2)
     q["cap_vol"] = round(q["top"] * 0.8 * 0.6, 3)
+    # 010202012 只管混凝土，钢筋、模板要各自独立列项，量得单独算。
+    q["cap_steel"] = round(q["cap_vol"] * 0.12, 3)
+    q["cap_form"] = round(q["top"] * 0.6 * 2, 2)
 
     q["sheet_w"] = round(q["top"] / 0.4 * (depth + 6) * 76.1 / 1000.0, 3)
+    # 拔桩后每根桩各留一个孔，孔径即锁口宽度。孔数与桩数相同。
+    q["sheet_hole"] = int(math.ceil(q["top"] / 0.4))
     q["waler_w"] = round(q["top"] * 0.172 * max(1, int(math.ceil(depth / 4.0))), 3)
     return q
 
@@ -517,7 +530,10 @@ def build_config(base, units, slope, project_name, drawing_name="", plan_name=""
     area_total = sum(q.get("area") or 0 for _, q in units)
     top_total = sum(q.get("top") or 0 for _, q in units)
     bottom_total = sum((q.get("bottom") or q.get("top") or 0) for _, q in units)
-    sump = int(bottom_total / 30) + 1 if bottom_total else 0
+    # 集水坑按每坑自己数：坑底排水沟每 30m 一座、两端各一座、每坑不少于 2 座。
+    # 拿各坑下口周长合计去除，等于把几个坑并成一条沟，座数会少算。
+    sump = sum(max(2, int((q.get("bottom") or q.get("top") or 0) / 30) + 1)
+               for _, q in units) if units else 0
     ladder = sum(max(2, int((q.get("top") or 0) / 50) + 1) for _, q in units) if units else 0
 
     def _sum(key):
@@ -530,9 +546,14 @@ def build_config(base, units, slope, project_name, drawing_name="", plan_name=""
     # 钉、孔按合计面积一次取整。分坑各自四舍五入再相加会差几个，
     # 招标清单的量要能对上总面积反算，差一个都是硬伤。
     nails = int(round(mesh_area / 2.25)) if mesh_area else 0
+    # 泄水孔只设在有面层的坡面上。自然放坡（slope_only）不挂网不喷浆，不设泄水孔，
+    # 它的坡面面积不能并进来摊孔数。
+    face_pits = [(l, q) for l, q in units
+                 if q.get("system") in ("slope_mesh", "soil_nail", "anchor_pile")]
+    face_area = sum(q.get("area") or 0 for _, q in face_pits)
     agg = {"area_total": round(area_total, 4), "top_total": round(top_total, 2),
            "bottom_total": round(bottom_total, 2), "nails": nails,
-           "weep": int(round(area_total / 9.0)) if area_total else 0,
+           "weep": int(round(face_area / 9.0)) if face_area else 0,
            "sump": sump, "ladder": ladder, "lump": 1,
            "shot_vol": round(_sum("shotcrete"), 4),
            "nail_cnt": int(_sum("nail_cnt")), "nail_hole": round(_sum("nail_hole"), 2),
@@ -701,30 +722,38 @@ def build_config(base, units, slope, project_name, drawing_name="", plan_name=""
     slope_desc = "、".join(f"1:{s}" for s in slopes) or f"1:{slope or 0.75}"
     same_slope = len(slopes) <= 1
     cfg["notes"] = [
-        ["一、编制依据", f"1. {basis[0]}；2. {basis[1]}；3. GB50854-2013《房屋建筑与装饰工程工程量计算规范》、"
-                        "GB50497-2019《建筑基坑工程监测技术标准》、JGJ120-2012《建筑基坑支护技术规程》。"],
-        ["二、计量口径", "图纸模型空间坐标单位为 mm，按 1:1 实尺量取。坡面面积＝（基坑上口周长＋下口周长）÷2 × 坡面斜长；"
-                        f"坡率取值 {slope_desc}，斜长系数按各坑实际坡率分别计算。开挖深度：{depth_desc}。"],
-        ["三、支护形式", f"各基坑支护形式：{sys_desc}。不同形式按各自子目分别列项，"
+        ["一、编制依据", f"1. {basis[0]}；2. {basis[1]}；3. GB/T 50854-2024《房屋建筑与装饰工程工程量计算标准》"
+                        "（住建部 2024 年第 191 号公告，2024-11-12 发布、2025-09-01 实施，替代已废止的 GB 50854-2013）；"
+                        "4. GB50497-2019《建筑基坑工程监测技术标准》、JGJ120-2012《建筑基坑支护技术规程》。"],
+        ["二、项目编码", "一至九位按 GB/T 50854-2024 附录 B「地基处理与边坡支护工程」设置：土钉 010202008、"
+                        "喷射混凝土 010202009、锚杆（锚索）010202007、型钢桩及钢板桩 010202006、"
+                        "钢筋混凝土腰梁及冠梁 010202012、钢腰梁 010202014、钢支撑 010202015、"
+                        "泥浆护壁成孔灌注桩 010302001；十至十二位按本工程顺序编排。标准附录未单列的"
+                        "配套项目（坡面修整、挂网、泄水孔、排水沟、集水坑、挡水坎、临边防护栏杆、上下通道、"
+                        "边坡监测等）按补充项目以「补」编码列项，具体编码由编制人按当地补充规定设定。"],
+        ["三、计量口径", "图纸模型空间坐标单位为 mm，按 1:1 实尺量取。坡面面积＝（基坑上口周长＋下口周长）÷2 × 坡面斜长；"
+                        f"坡率取值 {slope_desc}，斜长系数按各坑实际坡率分别计算；桩锚与钢板桩为垂直支护，"
+                        f"坡面斜长直接取开挖深度，不乘放坡系数。开挖深度：{depth_desc}。"],
+        ["四、支护形式", f"各基坑支护形式：{sys_desc}。不同形式按各自子目分别列项，"
                         "不做统一套用；同一项目内形式不同时，清单条数随形式增减。"],
-        ["四、重要差异说明", "施工方案材料表所列面积多为开挖面积或直接套用的估算值，与图纸坡面实算不符。"
+        ["五、重要差异说明", "施工方案材料表所列面积多为开挖面积或直接套用的估算值，与图纸坡面实算不符。"
                             "本清单按图纸几何实算工程量，不采用方案材料表数量；方案与图纸尺寸冲突时以图纸为准。"],
-        ["五、承包范围", f"本清单含：{scope}。"
+        ["六、承包范围", f"本清单含：{scope}。"
                         "不含：土方开挖及外运、垫层、灰土换填、主体结构，上述内容另行发包。"],
-        ["六、坡度与厚度", f"坡率 {slope_desc}，岩质段实际坡面面积小于综合值，结算时按现场实际坡率分区调整。"
+        ["七、坡度与厚度", f"坡率 {slope_desc}，岩质段实际坡面面积小于综合值，结算时按现场实际坡率分区调整。"
                           "喷层厚度按各坑方案做法取值，检测以现场钻芯厚度为准，不足处补喷。"],
-        ["七、报价要求", "综合单价包含人工、材料、机械、管理费、利润及风险费用。"
+        ["八、报价要求", "综合单价包含人工、材料、机械、管理费、利润及风险费用。"
                         + ("坡面修整、挂网、喷射混凝土护坡按同一坡面展开面积分别列项、工程量相同，"
                            "投标人应分别报价，不得重复计量；" if nails else "")
-                        + "凡单列的子目（成孔、钢筋、注浆、锚索、桩、腰梁等）均不含在其他子目综合单价内。"
+                        + "凡单列的子目（土钉、锚杆、灌注桩、钢板桩、钢围檩及支撑、腰梁、冠梁等）均不含在其他子目综合单价内。"
                           "规费、税金按现行规定另行计取。"],
-        ["八、工程量追溯", "所有工程量的计算式、输入参数及结果详见「工程量计算书」；该表结果直接驱动"
+        ["九、工程量追溯", "所有工程量的计算式、输入参数及结果详见「工程量计算书」；该表结果直接驱动"
                           "「分部分项工程量清单」的工程量列，可逐项复核。"
                           "方案未明确、按行业惯用值计列的参数，已在摘要「仍需人工确认」中逐条列出，须按设计复核后再定标。"],
     ]
     cfg["boq_note"] = ("编制说明：1. 本清单仅含基坑支护及配套排水、防护、监测工程，土方开挖、垫层、灰土换填不含在内；"
                        "2. 工程量按图纸几何实算，结算按实调整；3. 同一坡面上的修坡、挂网、喷射混凝土分别列项、工程量相同，"
-                       "分别报价、不得重复计量；4. 成孔、钢筋、注浆、锚索、桩等单列子目不含在其他子目综合单价内；"
+                       "分别报价、不得重复计量；4. 土钉、锚杆、桩、钢板桩、腰梁、冠梁等单列子目不含在其他子目综合单价内；"
                        "5. 详见「编制说明」及「工程量计算书」工作表。")
 
     for label, q in units:
@@ -970,7 +999,13 @@ def main():
 
     texts = grab_texts(report)
     depth, depth_src = find_depth(texts)
+    # 坡率先在图上找；图纸只标了个别坑的坡率时，退到方案正文找。
+    # 方案是专项设计，坡率写法比图纸自由，漏读会直接改变坡面面积。
     slope, slope_src = find_slope(texts)
+    if slope is None and plan_text:
+        slope, slope_src = find_slope(plan_text.splitlines())
+        if slope is not None:
+            slope_src = (slope_src or "")[:60]
 
     units = []
     sys_log = []
@@ -994,9 +1029,11 @@ def main():
             sysname, sys_basis = "slope_mesh", "未提供方案，按图纸挂网喷浆计列"
         params = support_params(sec, d_i or 0, sysname, plan_text)
         params["system"] = sysname
+        # 桩锚、钢板桩的桩间面是直的：坡率取 0，坡面斜长＝开挖深度。
+        slope_i = 0.0 if sysname in ("anchor_pile", "sheet_pile") else slope
         q = compute_quantities(ptop["length_mm"] / 1000.0,
                                (pbottom["length_mm"] / 1000.0) if pbottom else None,
-                               d_i, slope, params)
+                               d_i, slope_i, params)
         if not q:
             missing.append(label or f"基坑{i}")
             continue

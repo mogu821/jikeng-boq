@@ -43,7 +43,7 @@ def extract(path):
                 cells = []
                 for tc in tr.findall(W + "tc"):
                     cell_text = " ".join(
-                        _text_of(p).strip() for p in tc.findall(W + "p")
+                        _text_of(p).strip() for p in tc.iter(W + "p")
                     ).strip()
                     cells.append(cell_text.replace("\t", " "))
                 lines.append("\t".join(cells))

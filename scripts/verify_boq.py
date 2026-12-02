@@ -27,10 +27,12 @@ except ImportError:
 
 REQUIRED = ["分部分项工程量清单", "措施项目清单", "工程量计算书", "编制说明"]
 
-# 没有 config 时的兜底口径（放坡挂网喷浆这一种形式）；给了 --config 就按识别结果逐条核
-REQUIRED_BOQ = ["坡面修整", "挂网", "喷射混凝土护坡", "土钉", "U型固定钉", "泄水孔",
-                "基坑底排水沟", "坑顶道路边排水沟", "集水坑", "挡水坎", "临边防护栏杆",
-                "上下通道", "基坑边坡监测"]
+# 没有 config 时的兜底口径：支护形式未知，只认每个基坑都必须有的通用项，
+# 再加一条「至少要有一种支护子目」。把土钉、U型钉这类形式专属项写进必检，
+# 放到放坡挂网的表上就会误报缺项。
+REQUIRED_BOQ = ["基坑底排水沟", "坑顶道路边排水沟", "集水坑", "挡水坎",
+                "临边防护栏杆", "上下通道", "基坑边坡监测"]
+FACE_KW = ("坡面修整", "挂网", "喷射混凝土", "土钉", "钢板桩", "钻孔灌注桩", "冠梁", "锚索")
 
 
 def check(wb, expect=None):
@@ -79,8 +81,9 @@ def check(wb, expect=None):
                 for req in REQUIRED_BOQ:
                     if not any(req in n for n in names):
                         issues.append(f"[{sheet_name}] 缺少子目「{req}」——清单不全")
-                if len(data_rows) < len(REQUIRED_BOQ):
-                    issues.append(f"[{sheet_name}] 仅 {len(data_rows)} 条，少于模板 {len(REQUIRED_BOQ)} 条")
+                if not any(any(k in n for k in FACE_KW) for n in names):
+                    issues.append(f"[{sheet_name}] 没有任何支护子目（修坡/挂网/喷浆/土钉/桩/钢板桩）"
+                                  f"——至少应识别出一种支护形式")
             # 不论什么支护形式，排水、防护、监测都必须有
             for kw in ("基坑底排水沟", "挡水坎", "临边防护栏杆", "基坑边坡监测"):
                 if not any(kw in n for n in names):
@@ -146,7 +149,8 @@ def check(wb, expect=None):
                 if isinstance(c.value, str) and "示例" in c.value:
                     issues.append(f"[{sheet_name}] {c.coordinate} 残留模板占位「示例」: {c.value[:40]}")
 
-    # 6. merged cells with stray values (check APPLY to BOQ sheets only)    for sheet_name in ("分部分项工程量清单", "措施项目清单"):
+    # 6. merged cells with stray values (check APPLY to BOQ sheets only)
+    for sheet_name in ("分部分项工程量清单", "措施项目清单"):
         if sheet_name not in wb.sheetnames:
             continue
         ws = wb[sheet_name]
