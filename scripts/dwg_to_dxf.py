@@ -59,6 +59,7 @@ def find_engines():
         dwg2dxf.append(w)
     dwg2dxf += glob.glob(str(BIN_DIR / "dwg2dxf.exe"))
     dwg2dxf += glob.glob(str(BIN_DIR / "dwg2dxf"))
+    dwg2dxf += glob.glob(str(BIN_DIR / "*" / "dwg2dxf.exe"))
     for p in _exists(dwg2dxf):
         engines.append(("dwg2dxf", p))
 
@@ -90,7 +91,7 @@ def _convert_oda(exe, src, dst):
     input_dir, name, _ = _stage_input(src)
     cmd = [exe, str(input_dir), str(dst), "ACAD2018", "DXF", "0", "1", name]
     print("  [oda] " + " ".join(cmd))
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=clean_env())
+    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=300, env=clean_env())
     print("  [oda] exit=%s" % r.returncode)
     if r.stdout.strip():
         print("  [oda] out: " + r.stdout.strip()[:400])
@@ -103,7 +104,7 @@ def _convert_dwg2dxf(exe, src, dst):
     out = dst / (src.stem + ".dxf")
     cmd = [exe, "-y", "-o", str(out), str(src)]
     print("  [dwg2dxf] " + " ".join(cmd))
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=clean_env())
+    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=300, env=clean_env())
     print("  [dwg2dxf] exit=%s" % r.returncode)
     if r.stderr.strip():
         print("  [dwg2dxf] err: " + r.stderr.strip()[:300])
@@ -117,7 +118,7 @@ def _convert_accoreconsole(exe, src, dst):
         fh.write("_.SAVEAS\nDXF\n{}\n_.QUIT\n".format(out))
     cmd = [exe, "/i", str(src), "/s", str(scr)]
     print("  [accoreconsole] " + " ".join(cmd))
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=clean_env())
+    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=300, env=clean_env())
     print("  [accoreconsole] exit=%s" % r.returncode)
     if r.stdout.strip():
         print("  [accoreconsole] out: " + r.stdout.strip()[:300])

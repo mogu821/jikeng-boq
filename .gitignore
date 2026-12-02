@@ -28,3 +28,7 @@ Thumbs.db
 desktop.ini
 *.tmp
 *.bak
+
+# 便携转换引擎（30MB dll，不随仓库分发，用户自行下载 LibreDWG）
+bin/libredwg/
+bin/*.exe
