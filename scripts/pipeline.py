@@ -244,7 +244,7 @@ def main():
         found = []
         for name in os.listdir(dxf_dir):
             if name.lower().endswith(".dxf"):
-                found.append(os.path.join(out, "dxf", name))
+                found.append(os.path.join(dxf_dir, name))
         if not found:
             sys.exit("转换后没有产出 DXF 文件")
         dxf = found[0]
