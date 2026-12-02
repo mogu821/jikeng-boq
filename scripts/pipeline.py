@@ -208,6 +208,25 @@ def main():
     if not args.dxf and not args.dwg:
         ap.error("没找到图纸。用 --dxf/--dwg 指定，或把图纸放进当前目录后用 --auto")
 
+    # 扩展名不可信：文件头是 AC10xx 就是 DWG，哪怕它叫 .dxf
+    for attr in ("dxf", "dwg"):
+        p = getattr(args, attr)
+        if not p or not os.path.isfile(p):
+            continue
+        try:
+            with open(p, "rb") as fh:
+                head = fh.read(6)
+        except OSError:
+            continue
+        if head[:2] == b"AC" and head[2:].isdigit():
+            ver = head.decode("ascii", "ignore")
+            if attr == "dxf":
+                print("[check] %s 文件头 %s，是 DWG 不是 DXF，按 DWG 处理" % (os.path.basename(p), ver))
+                args.dwg, args.dxf = p, None
+            else:
+                print("[check] %s 文件头 %s（DWG 原生格式）" % (os.path.basename(p), ver))
+            break
+
     if args.dwg and not args.dxf:
         oda = find_oda()
         if not oda:
@@ -252,6 +271,14 @@ def main():
         report = json.load(fh)
     log.append(f"      parser={report.get('parser')}  图层 {len(report.get('layers', []))} 个  "
                f"标注 {len(report.get('texts', []))} 条  多段线 {len(report.get('polylines', []))} 条")
+
+    # 硬闸门：一个图元都没读出来，说明图纸根本没被正确解析（最常见是 DWG 当成 DXF 传进来）。
+    # 这种情况继续往下走只会用兜底尺寸编出一份假清单，必须直接停下。
+    if not report.get("polylines") and not report.get("texts"):
+        print("图纸里一个图元都没读出来（图层、标注、多段线全为 0），不是图纸有问题就是格式不对。")
+        print("最常见原因：传进来的是 DWG 而不是 DXF。请在 CAD 里另存为 DXF 后重跑。")
+        print("已停止，不生成清单——用默认尺寸编出来的清单不能用。")
+        sys.exit(4)
 
     plan_text = ""
     if args.docx:
