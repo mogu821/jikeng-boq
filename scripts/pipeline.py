@@ -108,14 +108,16 @@ def group_pits(report, layer_hint=None):
     def center(p):
         return ((p["x_min"] + p["x_max"]) / 2.0, (p["y_min"] + p["y_max"]) / 2.0)
 
+    def contains(a, b):
+        return (a["x_min"] <= b["x_min"] and a["x_max"] >= b["x_max"]
+                and a["y_min"] <= b["y_min"] and a["y_max"] >= b["y_max"])
+
+    # 同坑的上口与下口是同心套着的两条线，包围盒必有包含关系。
+    # 靠"中心距离近"分组会把挨得近的两个独立基坑并成一个，漏掉一整套子目。
     groups = []
     for p in closed:
-        cx, cy = center(p)
         for g in groups:
-            head = g[0]
-            span = max(head["x_max"] - head["x_min"], head["y_max"] - head["y_min"], 1.0)
-            gx, gy = center(head)
-            if abs(cx - gx) < span * 0.35 and abs(cy - gy) < span * 0.35:
+            if contains(g[0], p) or contains(p, g[0]):
                 g.append(p)
                 break
         else:
@@ -241,9 +243,12 @@ def _slot_of(name):
     return None
 
 
-def build_config(base, units, depth, slope, project_name, drawing_name="", plan_name=""):
-    """把每个基坑算好的量灌进配置，一坑一套。
+def build_config(base, units, slope, project_name, drawing_name="", plan_name="",
+                 plan_text=""):
+    """把每个基坑算好的量灌进配置。
 
+    清单按「每坑重复项 + 全局项」两类展开：护坡三项每坑一条，钉、孔、排水、
+    防护、监测全局一条。全项十四条模板、两坑即十六条，一条不少。
     计算结果列直接写数值，不写公式：openpyxl 存公式不存计算结果，
     打开的人看到一片空白，招标清单发出空白工程量等于废表。
     """
@@ -251,62 +256,136 @@ def build_config(base, units, depth, slope, project_name, drawing_name="", plan_
     cfg["project"] = project_name
     cfg["boq_title"] = f"{project_name}  基坑支护工程  分部分项工程量清单"
     cfg["calc_title"] = f"{project_name}  基坑支护工程  工程量计算书"
-    cfg["measure_subtitle"] = f"工程名称：{project_name}"
+    cfg["measure_subtitle"] = f"工程名称：{project_name}基坑支护工程"
     cfg["notes_title"] = f"{project_name}  基坑支护工程招标清单  编制说明"
 
     basis = [f"基坑支护方案图 {drawing_name}" if drawing_name else "基坑支护方案图",
              f"土方开挖专项施工方案 {plan_name}" if plan_name else "土方开挖专项施工方案"]
-    cfg["boq_subtitle"] = "编制依据：" + "、".join(basis) + " | 计量口径：按设计图示尺寸实算"
-    cfg["calc_subtitle"] = "依据图纸模型空间坐标 1:1 实尺量取；长度单位 m"
+    cfg["boq_subtitle"] = ("编制依据：" + "、".join(basis)
+                           + " | 计量口径：按设计图示尺寸实算，详见「工程量计算书」")
+    cfg["calc_subtitle"] = ("依据：" + "、".join(basis)
+                            + "；图纸坐标单位 mm，按 1:1 实尺量取")
 
     multi = len(units) > 1
     pending = []
 
-    # ---- 工程量计算书：每坑一套连续十行 ----
-    tmpl_calc = list(cfg.get("calc_rows", []))
+    # ---- 全局量 ----
+    area_total = sum(q.get("area") or 0 for _, q in units)
+    top_total = sum(q.get("top") or 0 for _, q in units)
+    bottom_total = sum((q.get("bottom") or q.get("top") or 0) for _, q in units)
+    nails = int(round(area_total / 2.25)) if area_total else 0
+    weep = int(round(area_total / 9.0)) if area_total else 0
+    sump = int(bottom_total / 30) + 1 if bottom_total else 0
+    ladder = sum(max(2, int((q.get("top") or 0) / 50) + 1) for _, q in units) if units else 0
+    agg = {"area_total": area_total, "top_total": round(top_total, 2),
+           "bottom_total": round(bottom_total, 2), "nails": nails, "weep": weep,
+           "sump": sump, "ladder": ladder, "lump": 1}
+
+    # ---- 工程量计算书：每坑一组，末尾一组全局 ----
     calc_rows, seq = [], 0
-    for label, q in units:
-        values = {"上口周长": q.get("top"), "下口周长": q.get("bottom"), "平均周长": q.get("avg"),
-                  "开挖深度": q.get("depth"), "坡率": q.get("slope"), "坡面斜长": q.get("slant"),
-                  "坡面面积": q.get("area"), "喷射混凝土量": q.get("shotcrete"),
-                  "摩擦钉数量": q.get("nails"), "泄水孔数量": q.get("weep")}
-        for t in tmpl_calc:
-            seq += 1
-            key = _slot_of(str(t[1]))
-            row = [seq, (f"{label}·" if multi else "") + str(t[1]), None, None, str(t[4]), None, t[6], t[7]]
-            v = values.get(key)
-            if v is not None:
-                shown = round(v, 2) if isinstance(v, float) else v
-                row[2] = shown if key in ("上口周长", "下口周长", "开挖深度", "坡率") else None
-                row[5] = shown
-            if key == "坡面斜长" and slope:
-                row[4] = f"深度×√(1+{slope}²)"
-            calc_rows.append(row)
+
+    def add(name, v1, v2, expr, result, unit, src):
+        nonlocal seq
+        seq += 1
+        calc_rows.append([seq, name, v1, v2, expr, result, unit, src])
+
+    for i, (label, q) in enumerate(units):
+        pre = label or ""
+        top = round(q.get("top") or 0, 2)
+        add(f"{pre}基坑上口周长", top, None, "图纸基坑轮廓图层上口线量取", top, "m", "图纸平面")
+        if q.get("bottom"):
+            bot = round(q["bottom"], 2)
+            add(f"{pre}基坑下口周长", bot, None, "图纸基坑轮廓图层下口线量取", bot, "m", "图纸平面")
+        else:
+            add(f"{pre}基坑下口周长", None, None, "未找到下口轮廓，按上口计", None, "m", "待复核")
+        add(f"{pre}平均周长", None, None, "(上口周长+下口周长)/2",
+            round(q.get("avg") or 0, 2), "m", "计算")
+        add(f"{pre}开挖深度", round(q.get("depth") or 0, 2), None,
+            q.get("depth_src") or "方案表", round(q.get("depth") or 0, 2), "m", "方案")
+        if i == 0:
+            add("边坡坡率", q.get("slope"), None,
+                f"土质边坡 1:{q.get('slope')}，岩质 1:0.3", q.get("slope"), "—", "图纸标注")
+        add(f"{pre}坡面斜长", None, None,
+            f"深度×√(1+{q.get('slope')}²)", round(q.get("slant") or 0, 4), "m", "计算")
+        add(f"{pre}坡面面积", None, None, "平均周长×坡面斜长",
+            round(q.get("area") or 0, 4), "m²", "计算")
+
+    add("坡面面积合计", None, None, "各基坑坡面面积之和", round(area_total, 4), "m²", "计算")
+    add("C20喷射混凝土量", None, None, "坡面面积合计×0.06m",
+        round(area_total * 0.06, 4), "m³", "图纸60mm厚")
+    add("φ6摩擦钉数量", None, None, "坡面面积÷(1.5×1.5) 取整", nails, "根", "图纸@1.5m")
+    add("φ6 U型固定钉数量", None, None, "坡面面积÷(1.5×1.5) 取整", nails, "根", "图纸@1.5m")
+    add("φ50泄水孔数量", None, None, "坡面面积÷(3×3) 取整，3m×3m梅花形", weep, "个", "方案")
+    add("基坑底排水沟长度", None, None, "各基坑下口周长合计", round(bottom_total, 2), "m", "图纸/方案")
+    add("坑顶道路边排水沟长度", None, None, "各基坑上口周长合计", round(top_total, 2), "m", "图纸/方案")
+    add("集水坑数量", None, None, "坑底排水沟每30m设1座，两端各计1座", sump, "座", "方案")
+    add("挡水坎长度", None, None, "按各基坑上口周长计", round(top_total, 2), "m", "方案")
+    add("临边防护栏杆长度", None, None, "按各基坑上口周长计", round(top_total, 2), "m", "方案")
+    add("上下通道数量", None, None, "上口周长每50m 1座，且每基坑不少于2座", ladder, "座", "方案")
     cfg["calc_rows"] = calc_rows
 
-    # ---- 分部分项：每坑四项，编码连续 ----
+    # ---- 分部分项：每坑重复项先展开，再全局项；编码按前缀连续 ----
     tmpl_items = list(cfg.get("boq_items", []))
     items, counters = [], {}
+
+    def code_for(stem):
+        counters[stem] = counters.get(stem, 0) + 1
+        return f"{stem}{counters[stem]:03d}"
+
+    def qty_of(key, q):
+        if key == "area":
+            return round(q.get("area") or 0, 2) or None
+        return agg.get(key)
+
     for label, q in units:
         for t in tmpl_items:
-            code, name, feature, unit, _, remark = t
-            stem = code[:9] if not code.startswith("补") else "补"
-            counters[stem] = counters.get(stem, 0) + 1
-            new_code = f"{stem}{counters[stem]:03d}"
-            new_name = f"{name}（{label}）" if multi else name
-            new_feature = feature
-            if label:
-                new_feature = feature.replace("1.部位：基坑边坡", f"1.部位：{label}基坑边坡")
-            if "坡面修整" in name or "钢板网" in name or "喷射混凝土" in name:
-                qty = round(q["area"], 2) if q.get("area") else None
-                note = f"平均周长 {q['avg']:.2f} m × 斜长 {q['slant']:.2f} m" if q.get("area") else "待复核"
-            elif "土钉" in name or "摩擦钉" in name:
-                qty = q.get("nails")
-                note = f"坡面面积 {q['area']:.2f} ÷ 2.25" if q.get("area") else "待复核"
+            if t.get("scope") != "per_pit":
+                continue
+            fmt = dict(q)
+            fmt["label"] = label or "本"
+            if label and t.get("name_tpl"):
+                item_name = t["name_tpl"].format(**fmt)
             else:
-                qty, note = None, remark
-            items.append([new_code, new_name, new_feature, unit, qty, note])
+                item_name = f"{t['name']}（{label}）" if label else t["name"]
+            items.append([code_for(t["stem"]), item_name,
+                          t["feature"].format(**fmt), t["unit"], qty_of(t["qty"], q),
+                          t["note"].format(**fmt)])
+    for t in tmpl_items:
+        if t.get("scope") != "global":
+            continue
+        fmt = dict(agg)
+        fmt["label"] = ""
+        items.append([code_for(t["stem"]), t["name"], t["feature"].format(**fmt),
+                      t["unit"], qty_of(t["qty"], {}), t["note"].format(**fmt)])
     cfg["boq_items"] = items
+
+    # ---- 编制说明 ----
+    depth_desc = "、".join(f"{l or '基坑'} {q.get('depth')}m" for l, q in units)
+    cfg["notes"] = [
+        ["一、编制依据", f"1. {basis[0]}；2. {basis[1]}；3. GB50854-2013《房屋建筑与装饰工程工程量计算规范》、"
+                        "GB50497-2019《建筑基坑工程监测技术标准》、JGJ120-2012《建筑基坑支护技术规程》。"],
+        ["二、计量口径", "图纸模型空间坐标单位为 mm，按 1:1 实尺量取。坡面面积＝（基坑上口周长＋下口周长）÷2 × 坡面斜长；"
+                        f"1:{slope or 0.75} 坡率对应斜长系数 {math.sqrt(1 + (slope or 0.75) ** 2):.4f}。开挖深度：{depth_desc}。"],
+        ["三、重要差异说明", "施工方案材料表所列面积多为开挖面积或直接套用的估算值，与图纸坡面实算不符。"
+                            "本清单按图纸几何实算工程量，不采用方案材料表数量；方案与图纸尺寸冲突时以图纸为准。"],
+        ["四、承包范围", "本清单含：坡面修整、钢板网铺设、喷射混凝土护坡（含养护）、摩擦钉、U型钉、泄水孔、"
+                        "基坑底排水沟、坑顶道路边排水沟、集水坑、挡水坎、临边防护栏杆、上下通道、基坑边坡监测。"
+                        "不含：土方开挖及外运、灌注桩、桩间土开挖、垫层、灰土换填、主体结构，上述内容另行发包。"],
+        ["五、坡度取值", f"图纸标注土质边坡 1:{slope or 0.75}、岩质边坡 1:0.3。清单按 1:{slope or 0.75} 综合计列；"
+                        "岩质段实际坡面面积小于综合值，结算时按现场实际坡率分区计量调整。"],
+        ["六、报价要求", "综合单价包含人工、材料、机械、管理费、利润及风险费用。坡面修整、钢板网铺设、喷射混凝土护坡"
+                        "按同一坡面展开面积分别列项、工程量相同，投标人应分别报价，不得重复计量；"
+                        "摩擦钉、U型钉、泄水孔单列计价，不含在护坡各项单价内。规费、税金按现行规定另行计取。"],
+        ["七、工程量追溯", "所有工程量的计算式、输入参数及结果详见「工程量计算书」；该表结果直接驱动"
+                          "「分部分项工程量清单」的工程量列，可逐项复核。"],
+        ["八、清单拆分说明", "原「喷射混凝土护坡」综合项拆分为坡面修整、钢板网铺设、喷射混凝土护坡（含养护）三项，"
+                            "各自按坡面展开面积计量、工程量相同；养护并入喷射混凝土项，不单独列项。"
+                            "摩擦钉、U型钉、泄水孔维持单列，并在项目特征中明确计价边界。"],
+    ]
+    cfg["boq_note"] = ("编制说明：1. 本清单仅含基坑支护及配套排水、防护、监测工程，土方开挖、桩基、垫层、灰土换填不含在内；"
+                       "2. 工程量按图纸几何实算，结算按实调整；3. 坡面修整、钢板网铺设、喷射混凝土护坡三项为同一坡面，"
+                       "工程量相同，分别报价、不得重复计量；4. 摩擦钉、U型钉、泄水孔单列计价，不含在上述三项综合单价内；"
+                       "5. 详见「编制说明」及「工程量计算书」工作表。")
 
     for label, q in units:
         tag = f"{label}：" if multi else ""
@@ -314,17 +393,48 @@ def build_config(base, units, depth, slope, project_name, drawing_name="", plan_
             pending.append(f"{tag}下口周长：未找到第二条闭合轮廓，平均周长按上口单边计，需复核")
         elif q.get("bottom_src") == "按放坡推算":
             pending.append(f"{tag}下口周长：已按 1:{q['slope']} 放坡推算 {q['bottom']} m，需复核")
+        if q.get("depth_src") in (None, "", "方案表"):
+            pending.append(f"{tag}开挖深度：图纸未标注，取自方案；若有分楼号深度表请核对")
     if not units:
         pending.append("图纸几何量不足，未计算任何工程量")
-    if not depth:
-        pending.append("开挖深度：图纸标注未识别，请从方案或剖面图确认")
     if not slope:
         pending.append("边坡坡率：图纸未识别，暂按土质 1:0.75 计列")
-
-    for note in cfg.get("notes", []):
-        if note[0].startswith("一、编制依据"):
-            note[1] = f"1. {basis[0]}；2. {basis[1]}；3. GB50854-2013、GB50497-2019、JGJ120-2012。"
     return cfg, pending
+
+
+def find_depth_for_plan(plan_text, label):
+    """按楼号在施工方案里找这个基坑自己的开挖深度。
+
+    同一个项目里几个基坑深度常常不同（1 号 4.82、2 号 4.89、探亲楼 4.43），
+    全局取一个值会让部分基坑的面积算错。
+    """
+    if not plan_text or not label:
+        return None, None
+    keys = [label]
+    m = re.search(r"\d+\s*号", label)
+    if m:
+        keys.append(m.group(0).replace(" ", ""))
+    for line in plan_text.splitlines():
+        flat = line.replace(" ", "")
+        if not any(k.replace(" ", "") in flat for k in keys):
+            continue
+        # 优先取「深度」后面紧跟的数，避免把「1、2号」里的楼号当成深度
+        m = re.search(r"深度[^0-9]{0,8}([0-9]+(?:\.[0-9]+)?)", line)
+        if m:
+            v = float(m.group(1))
+            if 1.0 <= v <= 20.0:
+                return v, line.strip()[:60]
+        # 其次取带小数的数（深度几乎都带小数，楼号很少带）
+        for num in re.findall(r"([0-9]+\.[0-9]+)", line):
+            v = float(num)
+            if 1.0 <= v <= 20.0:
+                return v, line.strip()[:60]
+        # 最后才接受整数，且排除楼号常见的小值
+        for num in re.findall(r"(?<![0-9.])([0-9]+)(?![0-9.])", line):
+            v = float(num)
+            if 1.5 <= v <= 20.0:
+                return v, line.strip()[:60]
+    return None, None
 
 
 def ensure_openpyxl():
@@ -514,18 +624,24 @@ def main():
     units = []
     for i, (ptop, pbottom) in enumerate(pits, 1):
         label = pit_label(report, ptop, i) if len(pits) > 1 else ""
+        d_i, d_src_i = (find_depth_for_plan(plan_text, label)
+                        if plan_text and label else (None, None))
+        if d_i is None:
+            d_i, d_src_i = depth, depth_src
         q = compute_quantities(ptop["length_mm"] / 1000.0,
                                (pbottom["length_mm"] / 1000.0) if pbottom else None,
-                               depth, slope)
+                               d_i, slope)
+        q["depth_src"] = d_src_i
         units.append((label, q))
     log.append(f"[gate] 识别到 {len(units)} 个基坑："
-               + "、".join(f"{l or '主基坑'}({q.get('area') or 0:.0f}m²)" for l, q in units))
+               + "、".join(f"{l or '主基坑'}({q.get('area') or 0:.0f}m²,深{q.get('depth')}m)"
+                           for l, q in units))
 
     drawing_name = os.path.basename(args.dwg or args.dxf or "")
     plan_name = os.path.basename(args.docx) if args.docx else ""
     with open(os.path.join(ROOT, "assets", "config.example.json"), encoding="utf-8") as fh:
         base = json.load(fh)
-    cfg, pending = build_config(base, units, depth, slope, args.project, drawing_name, plan_name)
+    cfg, pending = build_config(base, units, slope, args.project, drawing_name, plan_name, plan_text)
     config_path = os.path.join(out, "config.draft.json")
     with open(config_path, "w", encoding="utf-8") as fh:
         json.dump(cfg, fh, ensure_ascii=False, indent=2)
@@ -569,7 +685,12 @@ def main():
     if loose:
         lines.append(f"- 最长开放线 {loose['length_mm']/1000.0:.2f} m（图层「{loose['layer']}」）"
                      f"——开放线不是周长，**未参与任何计算**")
-    lines.append(f"- 开挖深度：{f'**{depth} m**（来源：「{depth_src}」）' if depth else '**未识别**'}")
+    if depth:
+        lines.append(f"- 开挖深度：**{depth} m**（来源：「{depth_src}」）")
+    elif units and all(q.get("depth") for _, q in units):
+        lines.append("- 开挖深度：**按方案分楼号取值**，各坑不同（见上）")
+    else:
+        lines.append("- 开挖深度：**未识别**")
     lines.append(f"- 边坡坡率：{f'**1:{slope}**（来源：「{slope_src}」）' if slope else '**未识别**'}")
     lines.append("")
 

@@ -26,6 +26,11 @@ except ImportError:
 
 REQUIRED = ["分部分项工程量清单", "措施项目清单", "工程量计算书", "编制说明"]
 
+# 分部分项必须出现的子目：每坑一项的护坡三项 + 全局十项
+REQUIRED_BOQ = ["坡面修整", "钢板网铺设", "喷射混凝土护坡", "土钉", "U型固定钉", "泄水孔",
+                "基坑底排水沟", "坑顶道路边排水沟", "集水坑", "挡水坎", "临边防护栏杆",
+                "上下通道", "基坑边坡监测"]
+
 
 def check(wb):
     issues = []
@@ -54,6 +59,22 @@ def check(wb):
         if not data_rows:
             issues.append(f"[{sheet_name}] 合计行前没有数据行")
             continue
+
+        # 分部分项：子目一条不能少、编码唯一、序号连续
+        if sheet_name == "分部分项工程量清单":
+            names = [str(ws.cell(r, 3).value or "") for r in data_rows]
+            for req in REQUIRED_BOQ:
+                if not any(req in n for n in names):
+                    issues.append(f"[{sheet_name}] 缺少子目「{req}」——清单不全")
+            codes = [str(ws.cell(r, 2).value or "") for r in data_rows]
+            dup = sorted({c for c in codes if codes.count(c) > 1})
+            if dup:
+                issues.append(f"[{sheet_name}] 项目编码重复: {dup}")
+            seqs = [ws.cell(r, 1).value for r in data_rows]
+            if seqs != list(range(1, len(seqs) + 1)):
+                issues.append(f"[{sheet_name}] 序号不连续: {seqs}")
+            if len(data_rows) < len(REQUIRED_BOQ):
+                issues.append(f"[{sheet_name}] 仅 {len(data_rows)} 条，少于模板 {len(REQUIRED_BOQ)} 条")
 
         for r in data_rows:
             qty = ws.cell(r, 6).value
@@ -109,8 +130,7 @@ def check(wb):
                 if isinstance(c.value, str) and "示例" in c.value:
                     issues.append(f"[{sheet_name}] {c.coordinate} 残留模板占位「示例」: {c.value[:40]}")
 
-    # 6. merged cells with stray values (check APPLY to BOQ sheets only)
-    for sheet_name in ("分部分项工程量清单", "措施项目清单"):
+    # 6. merged cells with stray values (check APPLY to BOQ sheets only)    for sheet_name in ("分部分项工程量清单", "措施项目清单"):
         if sheet_name not in wb.sheetnames:
             continue
         ws = wb[sheet_name]
