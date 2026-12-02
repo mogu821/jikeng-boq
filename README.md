@@ -24,7 +24,7 @@
 ### WorkBuddy 技能目录
 
 ```bash
-git clone <仓库地址> ~/.workbuddy/skills/foundation-pit-bid-boq
+git clone https://gitee.com/mogu821/foundation-pit-bid-boq.git ~/.workbuddy/skills/foundation-pit-bid-boq
 ```
 
 或直接下载 Release 中的 `foundation-pit-bid-boq.zip`，解压到：
