@@ -15,7 +15,8 @@ import sys
 try:
     import openpyxl
 except ImportError:
-    sys.exit("openpyxl required: pip install openpyxl")
+    sys.exit("缺少 openpyxl，无法生成 XLSX。先跑 python scripts/check_env.py 自检，再执行：\n"
+             "  pip install openpyxl -i https://pypi.tuna.tsinghua.edu.cn/simple")
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side

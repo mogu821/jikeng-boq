@@ -40,19 +40,31 @@ git clone https://gitee.com/mogu821/foundation-pit-bid-boq.git ~/.workbuddy/skil
 
 > 根据图纸和施工方案，给我出一个基坑支护招标清单
 
-### Python 依赖
+### 依赖
 
-脚本本身只需标准库即可运行 DXF 文字提取和 DOCX 解析，另需：
+先跑一次自检，它会告诉你当前机器缺什么、该敲哪条命令：
 
 ```bash
-pip install ezdxf openpyxl
+python scripts/check_env.py
 ```
 
-DWG 转 DXF 需要 [ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter)（免费，需注册下载）。
+- **必需**：`openpyxl`（写 XLSX）
+- **可选**：`ezdxf`（解析 DXF；不装会自动降级到内置 `dxf_lite`，纯标准库，结果一致）
+- **可选**：`matplotlib`（把图纸渲染成 PNG 看图用）
+- **可选**：`python-docx`（不装也能用 `extract_docx.py` 零依赖提取）
+
+```bash
+pip install openpyxl -i https://pypi.tuna.tsinghua.edu.cn/simple
+```
+
+DWG 转 DXF 需要 [ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter)（免费，需注册下载）。没有 ODA 时脚本转不了 DWG——ezdxf 读不了 DWG，只能让 CAD 另存为 DXF。
 
 ## 快速开始
 
 ```bash
+# 0. 环境自检（缺什么、装什么，一条命令看清）
+python scripts/check_env.py
+
 # 1. DWG 转 DXF（已有 DXF 可跳过）
 python scripts/dwg_to_dxf.py drawing.dwg ./dxf
 
@@ -82,8 +94,10 @@ python scripts/render_dxf.py ./dxf/drawing.dxf --output-dir ./png \
 foundation-pit-bid-boq/
 ├── SKILL.md                       # 技能元数据与工作流
 ├── scripts/
+│   ├── check_env.py               # 环境自检（依赖 / ODA / 修复命令）
 │   ├── dwg_to_dxf.py              # ODA 转换（清代理）
-│   ├── analyze_dxf.py             # DXF 解析
+│   ├── analyze_dxf.py             # DXF 解析（ezdxf 优先，可降级）
+│   ├── dxf_lite.py                # 零依赖 DXF 解析器
 │   ├── extract_docx.py            # DOCX 全文提取（零依赖）
 │   ├── build_boq.py               # 配置驱动清单生成器
 │   ├── render_dxf.py              # DXF 分区域渲染 PNG
@@ -109,6 +123,7 @@ foundation-pit-bid-boq/
 
 ## 设计约定
 
+- **能离线跑**：DXF 解析带零依赖兜底，没装 ezdxf 也能出清单，不拿环境当借口。
 - **图纸优先**：方案材料表与图纸不符时，以图纸为准并在编制说明中列明差异。
 - **公式联动**：清单工程量引用计算书单元格，不硬编码。
 - **特征写全**：材料规格写到毫毫米级（如网孔 60mm×100mm、丝径 1.2mm），不写易误读的简写。

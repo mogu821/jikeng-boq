@@ -21,7 +21,8 @@ import sys
 try:
     import openpyxl
 except ImportError:
-    sys.exit("openpyxl required: pip install openpyxl")
+    sys.exit("缺少 openpyxl，无法校验 XLSX。先跑 python scripts/check_env.py 自检，再执行：\n"
+             "  pip install openpyxl -i https://pypi.tuna.tsinghua.edu.cn/simple")
 
 REQUIRED = ["分部分项工程量清单", "措施项目清单", "工程量计算书", "编制说明"]
 

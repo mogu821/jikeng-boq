@@ -2,6 +2,10 @@
 # -*- coding: utf-8 -*-
 """Extract text annotations, layer stats and geometry measurements from DXF.
 
+Works with or without ezdxf installed:
+- ezdxf present  -> full parser
+- ezdxf missing  -> built-in dxf_lite (standard library only), same output shape
+
 Usage:
     python analyze_dxf.py drawing.dxf
     python analyze_dxf.py drawing.dxf --json out.json
@@ -11,12 +15,19 @@ import argparse
 import collections
 import json
 import math
+import os
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import dxf_lite
 
 try:
     import ezdxf
+    HAS_EZDXF = True
 except ImportError:
-    sys.exit("ezdxf required: pip install ezdxf")
+    ezdxf = None
+    HAS_EZDXF = False
 
 
 def polyline_length(points, closed=False):
@@ -31,7 +42,7 @@ def polyline_length(points, closed=False):
     return total
 
 
-def analyze(path):
+def analyze_with_ezdxf(path):
     doc = ezdxf.readfile(path)
     msp = doc.modelspace()
     texts = []
@@ -77,7 +88,7 @@ def analyze(path):
 
     texts.sort(key=lambda t: (-t["y"], t["x"]))
     return {
-        "file": path, "dxf_version": doc.dxfversion,
+        "file": path, "dxf_version": doc.dxfversion, "parser": "ezdxf",
         "layers": [{"name": l.dxf.name, "entities": dict(layer_stats[l.dxf.name])}
                    for l in doc.layers],
         "texts": texts, "dimensions": dimensions,
@@ -86,8 +97,14 @@ def analyze(path):
     }
 
 
+def analyze(path):
+    if HAS_EZDXF:
+        return analyze_with_ezdxf(path)
+    return dxf_lite.analyze(path)
+
+
 def print_report(data, layer_filter=None):
-    print(f"DXF: {data['file']}  version={data['dxf_version']}")
+    print(f"DXF: {data['file']}  version={data['dxf_version']}  parser={data.get('parser', '?')}")
     print("\n=== LAYERS ===")
     for layer in data["layers"]:
         print(f"  {layer['name']:24s} {layer['entities']}")
@@ -113,11 +130,17 @@ def print_report(data, layer_filter=None):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("dxf")
     ap.add_argument("--json", help="write structured JSON to this file")
     ap.add_argument("--layer", help="only print texts/polylines on this layer")
     args = ap.parse_args()
+
+    if not HAS_EZDXF:
+        print("[提示] 未安装 ezdxf，已切换到内置解析器 dxf_lite（纯标准库）。"
+              "块引用不会展开，多段线圆弧按弦长计。", file=sys.stderr)
+
     data = analyze(args.dxf)
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:

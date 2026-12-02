@@ -18,7 +18,9 @@ import sys
 try:
     import ezdxf
 except ImportError:
-    sys.exit("ezdxf required: pip install ezdxf")
+    sys.exit("渲染 PNG 需要 ezdxf。先跑 python scripts/check_env.py 自检，再执行：\n"
+             "  pip install ezdxf matplotlib -i https://pypi.tuna.tsinghua.edu.cn/simple\n"
+             "（只出清单不需要渲染，本脚本可跳过）")
 try:
     import matplotlib
     matplotlib.use("Agg")
@@ -26,7 +28,8 @@ try:
     from ezdxf.addons.drawing import Frontend, RenderContext
     from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
 except ImportError:
-    sys.exit("matplotlib required: pip install matplotlib")
+    sys.exit("渲染 PNG 需要 matplotlib。先跑 python scripts/check_env.py 自检，再执行：\n"
+             "  pip install matplotlib -i https://pypi.tuna.tsinghua.edu.cn/simple")
 
 
 def render(doc, msp, name, bounds, output_dir, figsize=(18, 10), dpi=130, aspect="equal"):

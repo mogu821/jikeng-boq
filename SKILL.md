@@ -18,6 +18,14 @@ agent_created: true
 
 ## Workflow
 
+### Step 0 — 环境自检（先跑这一步）
+
+```bash
+python scripts/check_env.py
+```
+
+一条命令列出基础库、ezdxf、matplotlib、python-docx、ODA 的状态，以及缺什么、该敲哪条命令补。缺 ezdxf 不影响出清单（自动降级到内置 `dxf_lite`）；缺 openpyxl 则一定出不了 XLSX，先装再往下走。
+
 ### Step 1 — 识别源文件
 
 确认图纸真实格式（DWG 文件头 `AC1032` = AutoCAD 2018，`AC1027` = 2013）。不要相信扩展名，DWG 改名成 PDF 的情况很常见。
@@ -30,11 +38,13 @@ agent_created: true
 python scripts/dwg_to_dxf.py <input.dwg或目录> <输出目录>
 ```
 
-无 ODA 时改用 `ezdxf` 直接读 DXF，或提示用户安装 ODA File Converter。
+没有 ODA 时，脚本里转不了 DWG（**ezdxf 只能读 DXF，读不了 DWG**，别在这上面绕）。让用户在 CAD 里另存为 DXF，或安装 ODA File Converter。
 
 ### Step 3 — 解析图纸
 
 运行 `scripts/analyze_dxf.py` 提取全部文字标注、图层实体统计、线段/多段线长度与尺寸标注。按图面 y/x 坐标排序输出，便于对照剖面图和大样图读参数。
+
+装了 ezdxf 就用 ezdxf；没装会自动切到内置 `dxf_lite`（纯标准库），输出结构完全一致，区别只有两点：块引用不展开、多段线里的圆弧按弦长计。基坑轮廓多由直线段构成，这两点通常不影响结果。GBK 编码的老图纸也能自动识别。
 
 ```bash
 python scripts/analyze_dxf.py <input.dxf>                    # 人类可读输出
@@ -86,11 +96,13 @@ python scripts/verify_boq.py 招标清单.xlsx
 ## Resources
 
 ### scripts/
+- `check_env.py` — 环境自检：依赖、ODA、缺失项与修复命令（开工先跑）
 - `dwg_to_dxf.py` — 清除代理后调用 ODA 转换 DWG→DXF
-- `analyze_dxf.py` — 解析 DXF 文字标注、图层、几何量
+- `analyze_dxf.py` — 解析 DXF 文字标注、图层、几何量（ezdxf 优先，缺失自动降级）
+- `dxf_lite.py` — 零依赖 DXF 解析器，analyze_dxf 的内置兜底
 - `extract_docx.py` — 提取 DOCX 全文为纯文本（零第三方依赖）
 - `build_boq.py` — 配置驱动的招标清单 XLSX 生成器
-- `render_dxf.py` — DXF 分区域渲染成 PNG（需 matplotlib）
+- `render_dxf.py` — DXF 分区域渲染成 PNG（需 ezdxf + matplotlib）
 - `verify_boq.py` — 清单公式与结构自动校验
 
 ### references/
